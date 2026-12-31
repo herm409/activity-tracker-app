@@ -14,10 +14,22 @@
  * Consuming apps only call signInWithCustomToken(token) and read the `plan` custom claim.
  */
 
-const { onRequest } = require("firebase-functions/v2/https");
+const { onRequest, onCall, HttpsError } = require("firebase-functions/v2/https");
 const { defineSecret } = require("firebase-functions/params");
 const admin = require("firebase-admin");
 const axios = require("axios");
+const crypto = require("crypto");
+const {
+  PLAN_IDS,
+  mapPlansToTier,
+  planRank,
+  normalizeOverrideReason,
+  isRemovalEvent,
+  isMemberGoneEvent,
+  extractPayloadPlan,
+  resolveWebhookPlan,
+  shouldFlagSpouseOverride,
+} = require("./webhookPlanLogic");
 
 admin.initializeApp();
 const db = admin.firestore();
@@ -32,14 +44,47 @@ const MIGHTY_WEBHOOK_SECRET = defineSecret("MIGHTY_WEBHOOK_SECRET");
 
 // ─── Constants ─────────────────────────────────────────────────────────────
 const BRIDGE_CALLBACK_URL = "https://mightycallback-vc2epchfzq-uc.a.run.app";
-const DEFAULT_APP_REDIRECT = "https://activitytracker-e2b7a.web.app";
+// Token may only return to these origins (exact match). Live lock on mightyLogin /
+// mightyCallback. Funnels, Connect Hub, Netlify previews, Firebase .web.app, www,
+// and http are off the list. A miss returns 400 "Invalid redirect".
+const ALLOWED_APP_ORIGINS = new Set([
+  "https://apps.wearetnv.com",
+  "https://gameplan.wearetnv.com",
+  "https://activity.wearetnv.com",
+  "https://text.wearetnv.com",
+  "https://links.wearetnv.com",
+  "https://zoom.wearetnv.com",
+  "https://groups.wearetnv.com",
+  "https://pctracker.wearetnv.com",
+  "https://retention.wearetnv.com",
+  "https://social.wearetnv.com",
+  "https://openstrong.wearetnv.com",
+]);
+const DEFAULT_APP_REDIRECT = "https://activity.wearetnv.com";
 const USER_AGENT = "MightyAuthBridge/1.0 (+https://activitytracker-e2b7a.web.app)";
 
-/** Known plan IDs in Team NuVision (source of truth; names used as fallback). */
-const PLAN_IDS = {
-  PRO: 1927813, // "Pro Access"
-  PLATINUM: 1927814, // "Platinum Access"
-};
+/**
+ * Exact-origin allowlist. Path/query on an allowed origin is kept.
+ * Missing/empty raw → default (https://activity.wearetnv.com).
+ * Returns the URL string, or null (caller sends 400 Invalid redirect).
+ */
+function allowedAppRedirect(raw) {
+  const value =
+    raw == null || String(raw).trim() === ""
+      ? DEFAULT_APP_REDIRECT
+      : String(raw).trim();
+  try {
+    const u = new URL(value);
+    if (u.protocol !== "https:") return null;
+    if (u.username || u.password) return null;
+    if (!ALLOWED_APP_ORIGINS.has(u.origin)) return null;
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** Plan IDs (PRO=1927813, PLATINUM=1927814, NON_TNV_COUSINS=1927816) imported from ./webhookPlanLogic. */
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
@@ -181,29 +226,17 @@ async function resolveNumericNetworkId(networkId, adminApiKey) {
   return null;
 }
 
-/**
- * Map Mighty plan list → FREE | PRO | PLATINUM.
- * Highest tier wins if a member somehow has multiple.
- */
-function mapPlansToTier(plans) {
-  const list = Array.isArray(plans) ? plans : [];
-  let tier = "FREE";
-  let planName = "Free";
-
-  for (const p of list) {
-    const id = Number(p.id || p.plan_id || p.plan?.id || 0);
-    const name = String(p.name || p.plan?.name || "").toLowerCase();
-
-    if (id === PLAN_IDS.PLATINUM || name.includes("platinum")) {
-      return { tier: "PLATINUM", planName: p.name || p.plan?.name || "Platinum Access" };
-    }
-    if (id === PLAN_IDS.PRO || (name.includes("pro") && !name.includes("non-tnv"))) {
-      tier = "PRO";
-      planName = p.name || p.plan?.name || "Pro Access";
-    }
-  }
-
-  return { tier, planName };
+// Plan mapping, removal/member-gone checks, and payload extraction live in ./webhookPlanLogic.js
+function webhookEventType(body, payload) {
+  return String(
+    body.event_type ||
+      body.event ||
+      body.type ||
+      payload.event_type ||
+      payload.event ||
+      payload.type ||
+      ""
+  );
 }
 
 /** Extract items from paginated or raw Admin API responses. */
@@ -561,6 +594,33 @@ async function resolveUserPlan(networkId, member, adminApiKey) {
   return { tier, planName, planSource };
 }
 
+/**
+ * Keep affiliates/{uid}.status in sync with plan.
+ * Only PRO / PLATINUM → "active"; everything else → "inactive".
+ * Associates never toggle status manually.
+ */
+async function syncAffiliateStatusForUid(firebaseUid, tier, planName) {
+  if (!firebaseUid) return;
+  const ref = db.collection("affiliates").doc(firebaseUid);
+  const snap = await ref.get();
+  if (!snap.exists) return;
+
+  const status = tier === "PRO" || tier === "PLATINUM" ? "active" : "inactive";
+  const plan =
+    tier === "PLATINUM" || tier === "PRO" || tier === "FREE" ? tier : "FREE";
+  await ref.set(
+    {
+      status,
+      plan,
+      planSnapshot: planName || tier || "Free",
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      updatedBy: "system:plan-sync",
+    },
+    { merge: true }
+  );
+  console.log(`[affiliates] status sync uid=${firebaseUid} → ${status}`);
+}
+
 async function upsertFirebaseUser(member, tier, planName) {
   let firebaseUser;
   try {
@@ -605,6 +665,13 @@ async function upsertFirebaseUser(member, tier, planName) {
     { merge: true }
   );
 
+  // Affiliate personalization status follows plan automatically
+  try {
+    await syncAffiliateStatusForUid(firebaseUser.uid, tier, planName);
+  } catch (err) {
+    console.log("[affiliates] plan sync skipped:", err.message);
+  }
+
   return firebaseUser;
 }
 
@@ -614,7 +681,10 @@ exports.mightyLogin = onRequest(
   (req, res) => {
     const subdomain = MIGHTY_SUBDOMAIN.value();
     const clientId = MIGHTY_CLIENT_ID.value();
-    const redirectUri = req.query.redirect_uri || DEFAULT_APP_REDIRECT;
+    const redirectUri = allowedAppRedirect(req.query.redirect_uri);
+    if (!redirectUri) {
+      return res.status(400).send("Invalid redirect");
+    }
 
     const stateString = Buffer.from(
       JSON.stringify({ redirectUri, nonce: Date.now() })
@@ -668,6 +738,12 @@ exports.mightyCallback = onRequest(
           console.log("State decode warning:", e.message);
         }
       }
+
+      const safeRedirect = allowedAppRedirect(appRedirectUri);
+      if (!safeRedirect) {
+        return res.status(400).send("Invalid redirect");
+      }
+      appRedirectUri = safeRedirect;
 
       const subdomain = MIGHTY_SUBDOMAIN.value();
       const networkId = normalizeNetworkId(MIGHTY_NETWORK_ID.value()) || subdomain;
@@ -741,6 +817,70 @@ exports.mightyCallback = onRequest(
   }
 );
 
+async function loadOverrideDocs(keys) {
+  const found = [];
+  const seen = new Set();
+  for (const key of keys.filter(Boolean)) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const snap = await db.collection("planOverrides").doc(key).get();
+    if (snap.exists) found.push({ id: snap.id, ...snap.data() });
+  }
+  return found;
+}
+
+/**
+ * Tiny collection — scan locally so we never add a Mighty API call
+ * or extra composite index just to find spouse dependents.
+ */
+async function findOverridesForSponsor({ email, mightyId }) {
+  const emailLc = String(email || "").toLowerCase();
+  const idStr = String(mightyId || "");
+  if (!emailLc && !idStr) return [];
+
+  const snap = await db.collection("planOverrides").get();
+  const matches = [];
+  for (const docSnap of snap.docs) {
+    const data = docSnap.data() || {};
+    if (data.active === false) continue;
+    const sponsor = String(data.sponsorEmail || "").toLowerCase();
+    const sponsorId = String(data.sponsorMightyId || "");
+    if ((emailLc && sponsor === emailLc) || (idStr && sponsorId && sponsorId === idStr)) {
+      matches.push({ id: docSnap.id, ...data });
+    }
+  }
+  return matches;
+}
+
+async function flagOverrideForReview(override, fields) {
+  await db.collection("planOverrides").doc(override.id).set(
+    {
+      reviewStatus: "needs_review",
+      reviewReason: fields.reviewReason || "",
+      reviewEventType: fields.eventType || "",
+      sponsorPlanBefore: fields.planBefore || "",
+      sponsorPlanAfter: fields.planAfter || "",
+      reviewFlaggedAt: admin.firestore.FieldValue.serverTimestamp(),
+    },
+    { merge: true }
+  );
+}
+
+async function writePlanChangeEvent(entry) {
+  await db.collection("planChangeEvents").add({
+    ...entry,
+    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+}
+
+async function notifyHosts(entry) {
+  await db.collection("hostNotifications").add({
+    ...entry,
+    read: false,
+    createdAt: admin.firestore.FieldValue.serverTimestamp(),
+  });
+}
+
 // ─── 3. WEBHOOK ────────────────────────────────────────────────────────────
 exports.mightyWebhook = onRequest(
   {
@@ -762,6 +902,7 @@ exports.mightyWebhook = onRequest(
     try {
       const body = req.body || {};
       const payload = body.payload || body.data || body;
+      const eventType = webhookEventType(body, payload);
 
       // Mighty webhook shapes vary by event; try common id fields
       const mightyMemberId = String(
@@ -773,58 +914,111 @@ exports.mightyWebhook = onRequest(
           ""
       );
 
+      const emailHint = String(
+        payload.email || payload.member?.email || payload.user?.email || ""
+      ).toLowerCase();
+
       if (!mightyMemberId || mightyMemberId === "undefined") {
         console.log("Webhook missing member id:", JSON.stringify(body).slice(0, 500));
         return res.status(200).send("OK – no member id");
       }
 
-      // Respect manual overrides (by mighty id or email if present)
-      const emailHint = String(
-        payload.email || payload.member?.email || payload.user?.email || ""
-      ).toLowerCase();
-      for (const key of [mightyMemberId, emailHint].filter(Boolean)) {
-        const overrideDoc = await db.collection("planOverrides").doc(key).get();
-        if (overrideDoc.exists && overrideDoc.data()?.active !== false && overrideDoc.data()?.plan) {
-          console.log(`Override active for ${key} – skipping webhook update`);
-          return res.status(200).send("OK – override active");
-        }
-      }
-
       const memberDoc = await db.collection("mightyMembers").doc(mightyMemberId).get();
-      if (!memberDoc.exists) {
-        console.log(`No Firebase record for Mighty member ${mightyMemberId}`);
-        return res.status(200).send("OK – unknown member");
-      }
+      const memberData = memberDoc.exists ? memberDoc.data() || {} : {};
+      const firebaseUid = memberData.firebaseUid || null;
+      const email = String(memberData.email || emailHint || "").toLowerCase();
+      const previousTier = String(memberData.plan || "FREE").toUpperCase();
 
-      const { firebaseUid, email } = memberDoc.data();
       const networkId =
         normalizeNetworkId(MIGHTY_NETWORK_ID.value()) || MIGHTY_SUBDOMAIN.value();
       const adminApiKey = MIGHTY_ADMIN_API_KEY.value();
 
-      let tier = "FREE";
-      let planName = "Free";
+      const { tier, planName, planSource } = await resolveWebhookPlan({
+        eventType,
+        payload,
+        fetchPlans: () => fetchMemberPlans(networkId, mightyMemberId, adminApiKey),
+        onError: (e) => console.error("Webhook plan lookup failed:", e.message),
+      });
 
-      // Prefer plan name from webhook payload when present
-      const payloadPlanName =
-        payload.plan?.name ||
-        payload.plan_name ||
-        payload.new_plan?.name ||
-        payload.subscription?.plan?.name ||
-        null;
+      const holderOverrides = await loadOverrideDocs([email, mightyMemberId]);
+      const activeHolderOverride = holderOverrides.find(
+        (row) => row.active !== false && row.plan
+      );
 
-      if (payloadPlanName) {
-        const mapped = mapPlansToTier([{ name: payloadPlanName, id: payload.plan?.id }]);
-        tier = mapped.tier;
-        planName = mapped.planName;
-      } else {
-        try {
-          const plans = await fetchMemberPlans(networkId, mightyMemberId, adminApiKey);
-          const mapped = mapPlansToTier(plans);
-          tier = mapped.tier;
-          planName = mapped.planName;
-        } catch (e) {
-          console.error("Webhook plan lookup failed:", e.message);
+      const linked = await findOverridesForSponsor({
+        email,
+        mightyId: mightyMemberId,
+      });
+
+      let flagged = 0;
+      for (const override of linked) {
+        if (!shouldFlagSpouseOverride({ eventType, previousTier, tier, override })) {
+          continue;
         }
+        await flagOverrideForReview(override, {
+          reviewReason: `${email || mightyMemberId} changed ${previousTier} → ${tier}. Cancel or continue ${override.email || override.id}'s spouse override.`,
+          eventType,
+          planBefore: previousTier,
+          planAfter: tier,
+        });
+        flagged += 1;
+      }
+
+      // Standing admin / exception: never auto-cancel. Flag only if the
+      // person themselves left the network so a host can Cancel or Continue.
+      if (activeHolderOverride && isMemberGoneEvent(eventType)) {
+        const reason = normalizeOverrideReason(activeHolderOverride.reason);
+        if (reason === "admin" || reason === "exception" || !reason) {
+          await flagOverrideForReview(activeHolderOverride, {
+            reviewReason: `${email || mightyMemberId} left Team NuVision. Cancel or continue this ${reason || "unclassified"} override.`,
+            eventType,
+            planBefore: previousTier,
+            planAfter: tier,
+          });
+          flagged += 1;
+        }
+      }
+
+      await writePlanChangeEvent({
+        eventType: eventType || "unknown",
+        mightyMemberId,
+        email: email || "",
+        planBefore: previousTier,
+        planAfter: tier,
+        planName,
+        planSource,
+        flaggedOverrides: flagged,
+        knownMember: memberDoc.exists,
+      });
+
+      if (flagged > 0) {
+        try {
+          await notifyHosts({
+            type: "override_review",
+            title: "Override needs review",
+            message:
+              flagged === 1
+                ? `1 override needs Cancel or Continue after ${email || mightyMemberId} changed ${previousTier} → ${tier}.`
+                : `${flagged} overrides need Cancel or Continue after ${email || mightyMemberId} changed ${previousTier} → ${tier}.`,
+            mightyMemberId,
+            email: email || "",
+          });
+        } catch (err) {
+          console.log("Host notification skipped:", err.message);
+        }
+      }
+
+      // Active override on the member themselves still wins — do not overwrite claims.
+      if (activeHolderOverride) {
+        console.log(
+          `Override active for ${activeHolderOverride.id} (${normalizeOverrideReason(activeHolderOverride.reason) || "unclassified"}) – skipping claims update; flagged=${flagged}`
+        );
+        return res.status(200).send("OK – override active");
+      }
+
+      if (!memberDoc.exists) {
+        console.log(`No Firebase record for Mighty member ${mightyMemberId}`);
+        return res.status(200).send("OK – unknown member");
       }
 
       await admin.auth().setCustomUserClaims(firebaseUid, {
@@ -851,6 +1045,12 @@ exports.mightyWebhook = onRequest(
           },
           { merge: true }
         );
+
+        try {
+          await syncAffiliateStatusForUid(firebaseUid, tier, planName);
+        } catch (err) {
+          console.log("[affiliates] webhook plan sync skipped:", err.message);
+        }
       }
 
       console.log(`Webhook updated ${mightyMemberId} (${email || "?"}) → ${tier}`);
@@ -858,6 +1058,1085 @@ exports.mightyWebhook = onRequest(
     } catch (error) {
       console.error("Webhook error:", error);
       res.status(500).send("Error");
+    }
+  }
+);
+
+// ─── 4. PUBLIC AFFILIATE LOOKUP (replaces Google Apps Script) ──────────────
+/**
+ * GET /getAffiliate?username=LEGALSHIELDUSERNAME
+ *    also accepts ?link= / ?ref= / ?affiliate= for landing-page parity
+ *
+ * Returns public-safe fields only for active profiles:
+ *   { found: true, fullName, phone, email, corporateUsername, status,
+ *     plan: "free"|"pro"|"platinum", photoUrl?, hubLinks? }
+ * photoUrl and hubLinks are included when plan is "pro" or "platinum" and URLs are https.
+ * Callers that ignore new fields keep working.
+ * or { found: false }
+ *
+ * Public clients must never read the affiliates collection directly.
+ */
+
+function publicPlanFromAffiliate(data) {
+  const explicit = String(data.plan || "").trim().toUpperCase();
+  if (explicit === "PLATINUM" || explicit === "PRO" || explicit === "FREE") {
+    return explicit.toLowerCase();
+  }
+  const snap = String(data.planSnapshot || "").toLowerCase();
+  if (snap.includes("platinum")) return "platinum";
+  if (snap.includes("pro access") || /\bpro\b/.test(snap)) return "pro";
+  // Paid but unproven Platinum — never grant hub/photo during migration.
+  if (data.status === "active") return "pro";
+  return "free";
+}
+
+function publicPhotoUrl(data, plan) {
+  if (plan !== "pro" && plan !== "platinum") return null;
+  const url = String(data.photoUrl || "").trim();
+  if (!/^https:\/\//i.test(url) || url.length > 2048) return null;
+  return url;
+}
+
+const HUB_LINK_KINDS = new Set([
+  "instagram",
+  "facebook",
+  "linkedin",
+  "youtube",
+  "tiktok",
+  "x",
+  "website",
+  "other",
+]);
+
+function publicHubLinks(data, plan) {
+  if ((plan !== "pro" && plan !== "platinum") || !Array.isArray(data.hubLinks)) return null;
+  const out = [];
+  const seen = new Set();
+  for (const item of data.hubLinks) {
+    if (!item || typeof item !== "object") continue;
+    const url = String(item.url || "").trim();
+    if (!/^https:\/\//i.test(url) || url.length > 2048) continue;
+    try {
+      const host = new URL(url).hostname;
+      if (!host || host === "localhost") continue;
+    } catch {
+      continue;
+    }
+    const key = url.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const kind = HUB_LINK_KINDS.has(item.kind) ? item.kind : "website";
+    const label = String(item.label || "Link")
+      .replace(/[<>]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 40) || "Link";
+    out.push({ kind, label, url });
+    if (out.length >= 8) break;
+  }
+  return out.length ? out : null;
+}
+
+exports.getAffiliate = onRequest(
+  {
+    cors: true,
+    // Public HTTPS endpoint (landing pages call this unauthenticated).
+    // After deploy, if 403: grant allUsers Cloud Run Invoker on this function.
+  },
+  async (req, res) => {
+    // Only GET (and HEAD for health probes)
+    if (req.method === "OPTIONS") {
+      return res.status(204).send("");
+    }
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return res.status(405).json({ found: false, error: "Method not allowed" });
+    }
+
+    try {
+      const raw =
+        req.query.username ||
+        req.query.link ||
+        req.query.ref ||
+        req.query.affiliate ||
+        "";
+
+      const username = String(raw).trim();
+      if (!username) {
+        return res.status(200).json({ found: false });
+      }
+
+      const affiliate = await findActiveAffiliateByUsername(username);
+      if (!affiliate) {
+        return res.status(200).json({ found: false });
+      }
+
+      const data = affiliate;
+      const plan = publicPlanFromAffiliate(data);
+      const payload = {
+        found: true,
+        fullName: data.fullName || "",
+        phone: data.phone || "",
+        email: data.email || "",
+        corporateUsername: data.corporateUsername || null,
+        status: data.status || "active",
+        plan,
+      };
+      const photoUrl = publicPhotoUrl(data, plan);
+      if (photoUrl) payload.photoUrl = photoUrl;
+      const hubLinks = publicHubLinks(data, plan);
+      if (hubLinks) payload.hubLinks = hubLinks;
+      return res.status(200).json(payload);
+    } catch (error) {
+      console.error("[getAffiliate] error:", error);
+      // Fail closed for public personalization (landing stays generic)
+      return res.status(200).json({ found: false });
+    }
+  }
+);
+
+// ─── 5. AFTER-THE-MEETING TAKE (feedback.wearetnv.com) ──────────────────────
+// Public POST. Looks up the associate by Username, then Admin-SDK writes:
+//   users/{uid}/meetingTakes/{takeId}
+//   users/{uid}/notifications/{feedback_takeId}
+// Hub inbox (not built yet) will read notifications. Prospect never reads affiliates.
+
+const TAKE_ANSWER_KEYS = [
+  "clarity",
+  "want",
+  "stoodOut",
+  "lawyer",
+  "identity",
+  "will",
+  "business",
+  "opportunity",
+];
+const TAKE_ANSWER_VALUES = {
+  clarity: ["clear", "mixed", "lost"],
+  want: ["legal", "id", "will", "business", "opportunity", "both", "feedback"],
+  stoodOut: ["legal", "id", "will", "income", "team", "other"],
+  lawyer: ["yes", "not_really", "handle_myself"],
+  identity: ["protected", "havent_thought", "worried"],
+  will: ["yes", "in_progress", "no"],
+  business: ["yes", "no"],
+  opportunity: ["yes", "curious", "product_only"],
+};
+const TAKE_MEETS = ["virtual", "room", "replay"];
+const TAKE_HOTTEST = ["legal", "id", "will", "business", "opportunity", "both", "feedback"];
+const VALUE_PLANS = ["family", "id", "business", "income", "unsure"];
+
+function clipStr(raw, max) {
+  return String(raw || "").trim().slice(0, max);
+}
+
+function sanitizeTakeId(raw) {
+  const id = String(raw || "").trim();
+  if (/^[A-Za-z0-9_-]{8,80}$/.test(id)) return id;
+  return null;
+}
+
+function pickAnswers(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const out = {};
+  for (const key of TAKE_ANSWER_KEYS) {
+    const allowed = TAKE_ANSWER_VALUES[key];
+    const value = String(src[key] || "");
+    if (allowed.includes(value)) out[key] = value;
+  }
+  out.likedBest = clipStr(src.likedBest, 1000);
+  out.clarityNote = clipStr(src.clarityNote, 1000);
+  const wantList = Array.isArray(src.wants) ? src.wants : src.want ? [src.want] : [];
+  out.wants = wantList
+    .map((id) => String(id || ""))
+    .filter((id) => TAKE_HOTTEST.includes(id))
+    .slice(0, 8);
+  out.valuePlans = (Array.isArray(src.valuePlans) ? src.valuePlans : [])
+    .map((id) => String(id || ""))
+    .filter((id) => VALUE_PLANS.includes(id))
+    .slice(0, 8);
+  return out;
+}
+
+function pickScoreMap(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const out = {};
+  for (const key of TAKE_HOTTEST) {
+    const n = Number(src[key]);
+    if (Number.isFinite(n) && n >= 0 && n <= 4) out[key] = n;
+  }
+  return out;
+}
+
+function pickIdList(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((id) => String(id || ""))
+    .filter((id) => TAKE_HOTTEST.includes(id))
+    .slice(0, 8);
+}
+
+function interestLabel(id) {
+  return (
+    {
+      legal: "legal coverage",
+      id: "ID theft protection",
+      will: "getting a will done",
+      business: "small business coverage",
+      opportunity: "the opportunity",
+      both: "coverage and becoming an associate",
+      feedback: "just sharing their take",
+    }[id] || id
+  );
+}
+
+function notificationCopy({ vName, hottest, also, comment, likedBest }) {
+  const who = clipStr(vName, 80) || "Someone";
+  const title = `${who} finished their take`;
+  const bits = [];
+  if (hottest === "feedback") bits.push("Just sharing feedback — not ready to start.");
+  else if (hottest) bits.push(`They want: ${interestLabel(hottest)}.`);
+  if (Array.isArray(also) && also.length) {
+    bits.push(`Also: ${also.map(interestLabel).join(", ")}.`);
+  }
+  const liked = clipStr(likedBest, 1000);
+  if (liked) bits.push(`Liked best: “${liked}”`);
+  const asked = clipStr(comment, 1000);
+  if (asked) bits.push(`They asked: “${asked}”`);
+  if (!bits.length) bits.push("Finished their take.");
+  return { title, body: bits.join(" ") };
+}
+
+function usernameLookupKeys(raw) {
+  const username = String(raw || "").trim().replace(/\s+/g, "");
+  if (!username) return [];
+  const lower = username.toLowerCase();
+  const stripped = lower.replace(/[^a-z0-9_-]/g, "");
+  const keys = [lower];
+  if (stripped && stripped !== lower) keys.push(stripped);
+  return keys;
+}
+
+async function findActiveAffiliateByUsername(raw) {
+  const username = String(raw || "").trim();
+  if (!username) return null;
+  const keys = usernameLookupKeys(username);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    let snap = await db
+      .collection("affiliates")
+      .where("legalShieldUsernameLower", "==", key)
+      .where("status", "==", "active")
+      .limit(1)
+      .get();
+    if (snap.empty && i === 0) {
+      snap = await db
+        .collection("affiliates")
+        .where("legalShieldUsername", "==", username)
+        .where("status", "==", "active")
+        .limit(1)
+        .get();
+    }
+    if (!snap.empty) {
+      const doc = snap.docs[0];
+      return { id: doc.id, ...doc.data() };
+    }
+  }
+  return null;
+}
+
+/**
+ * POST /submitMeetingTake
+ * Body: { takeId, username, vName, meet, answers, scores, tags, hottest, also, comment, ctaClicked }
+ */
+exports.submitMeetingTake = onRequest(
+  {
+    cors: true,
+  },
+  async (req, res) => {
+    if (req.method === "OPTIONS") return res.status(204).send("");
+    if (req.method !== "POST") {
+      return res.status(405).json({ ok: false, error: "method_not_allowed" });
+    }
+
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const username = clipStr(body.username, 64);
+      if (username.length < 2) {
+        return res.status(200).json({ ok: false, error: "missing_username" });
+      }
+
+      const affiliate = await findActiveAffiliateByUsername(username);
+      if (!affiliate?.id) {
+        return res.status(200).json({ ok: false, error: "affiliate_not_found" });
+      }
+
+      const takeId = sanitizeTakeId(body.takeId) || db.collection("_").doc().id;
+      const hottest = TAKE_HOTTEST.includes(String(body.hottest || ""))
+        ? String(body.hottest)
+        : "legal";
+      const also = pickIdList(body.also);
+      const comment = clipStr(body.comment, 1000);
+      const vName = clipStr(body.vName, 80);
+      const meet = TAKE_MEETS.includes(String(body.meet || "")) ? String(body.meet) : "";
+      const ctaClicked = clipStr(body.ctaClicked, 32);
+      const likedBest = clipStr(
+        body.likedBest || (body.answers && body.answers.likedBest),
+        1000
+      );
+      const copy = notificationCopy({ vName, hottest, also, comment, likedBest });
+
+      const takeRef = db
+        .collection("users")
+        .doc(affiliate.id)
+        .collection("meetingTakes")
+        .doc(takeId);
+      const noteRef = db
+        .collection("users")
+        .doc(affiliate.id)
+        .collection("notifications")
+        .doc(`feedback_${takeId}`);
+
+      const now = admin.firestore.FieldValue.serverTimestamp();
+      const existing = await takeRef.get();
+
+      const takeDoc = {
+        schemaVersion: 1,
+        source: "feedback",
+        username,
+        vName,
+        meet,
+        answers: pickAnswers(body.answers),
+        scores: pickScoreMap(body.scores),
+        tags: pickIdList(body.tags),
+        hottest,
+        also,
+        comment,
+        ctaClicked,
+        updatedAt: now,
+      };
+
+      if (!existing.exists) {
+        takeDoc.createdAt = now;
+      }
+
+      const noteDoc = {
+        schemaVersion: 1,
+        source: "feedback",
+        type: "feedback.take_completed",
+        title: copy.title,
+        body: copy.body,
+        href: null,
+        updatedAt: now,
+        payload: {
+          takeId,
+          hottest,
+          tags: pickIdList(body.tags),
+          also,
+          comment,
+          vName,
+          meet,
+          ctaClicked,
+        },
+      };
+
+      if (!existing.exists) {
+        noteDoc.createdAt = now;
+        noteDoc.read = false;
+        noteDoc.readAt = null;
+      }
+
+      const batch = db.batch();
+      batch.set(takeRef, takeDoc, { merge: true });
+      batch.set(noteRef, noteDoc, { merge: true });
+      await batch.commit();
+
+      return res.status(200).json({ ok: true, takeId, updated: existing.exists });
+    } catch (error) {
+      console.error("[submitMeetingTake] error:", error);
+      return res.status(200).json({ ok: false, error: "write_failed" });
+    }
+  }
+);
+
+// ─── 6. POWER UP SETUP COMPLETE (powerup.wearetnv.com) ───────────────────────
+// Public POST. Looks up the associate by Username, then Admin-SDK writes:
+//   users/{uid}/powerUpCompletes/{completeId}
+//   users/{uid}/notifications/{powerup_completeId}
+// Member tap is the consent. Guest / unknown Username does not write.
+
+const POWERUP_COVERAGES = ["legal", "id", "both"];
+const POWERUP_CHANNELS = ["direct", "employer"];
+const POWERUP_CHECK_IDS = [
+  "ls-app",
+  "ls-activate",
+  "ls-home",
+  "ls-consult",
+  "ls-will",
+  "ls-coverage",
+  "ls-family",
+  "ls-notify",
+  "id-login",
+  "id-verify",
+  "id-360",
+  "id-privacy",
+  "id-trend",
+  "id-notify",
+  "quiz",
+];
+
+function powerUpCompleteId(username, firstName, coverage) {
+  const raw = `${String(username).trim().toLowerCase()}|${String(firstName).trim().toLowerCase()}|${String(coverage)}`;
+  const hash = crypto.createHash("sha256").update(raw).digest("hex").slice(0, 24);
+  return `powerup_${hash}`;
+}
+
+function coverageLabel(coverage) {
+  if (coverage === "both") return "LegalShield + IDShield";
+  if (coverage === "id") return "IDShield";
+  return "LegalShield";
+}
+
+function powerUpNotificationCopy({ firstName, coverage, channel }) {
+  const who = clipStr(firstName, 80) || "Someone";
+  const title = `${who} finished Power Up`;
+  const bits = [`${coverageLabel(coverage)} setup marked done.`];
+  if (channel === "employer") bits.push("Employer / benefits.");
+  return { title, body: bits.join(" ") };
+}
+
+function pickPowerUpChecks(raw) {
+  const list = Array.isArray(raw) ? raw : [];
+  const seen = new Set();
+  const out = [];
+  for (const id of list) {
+    const key = String(id || "");
+    if (!POWERUP_CHECK_IDS.includes(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out.slice(0, 20);
+}
+
+/**
+ * POST /submitPowerUpComplete
+ * Body: { username, firstName, coverage, channel, family, completedIds }
+ */
+exports.submitPowerUpComplete = onRequest(
+  {
+    cors: true,
+  },
+  async (req, res) => {
+    if (req.method === "OPTIONS") return res.status(204).send("");
+    if (req.method !== "POST") {
+      return res.status(405).json({ ok: false, error: "method_not_allowed" });
+    }
+
+    try {
+      const body = req.body && typeof req.body === "object" ? req.body : {};
+      const username = clipStr(body.username, 64);
+      if (username.length < 2) {
+        return res.status(200).json({ ok: false, error: "missing_username" });
+      }
+
+      const affiliate = await findActiveAffiliateByUsername(username);
+      if (!affiliate?.id) {
+        return res.status(200).json({ ok: false, error: "affiliate_not_found" });
+      }
+
+      const firstName = clipStr(body.firstName || body.vName, 80);
+      const coverage = POWERUP_COVERAGES.includes(String(body.coverage || ""))
+        ? String(body.coverage)
+        : "both";
+      const channel = POWERUP_CHANNELS.includes(String(body.channel || ""))
+        ? String(body.channel)
+        : "direct";
+      const family = String(body.family || "") === "yes" ? "yes" : "no";
+      const completedIds = pickPowerUpChecks(body.completedIds);
+      const completeId = powerUpCompleteId(username, firstName, coverage);
+      const copy = powerUpNotificationCopy({ firstName, coverage, channel });
+
+      const completeRef = db
+        .collection("users")
+        .doc(affiliate.id)
+        .collection("powerUpCompletes")
+        .doc(completeId);
+      const noteRef = db
+        .collection("users")
+        .doc(affiliate.id)
+        .collection("notifications")
+        .doc(completeId);
+
+      const now = admin.firestore.FieldValue.serverTimestamp();
+      const existing = await completeRef.get();
+
+      const completeDoc = {
+        schemaVersion: 1,
+        source: "power-up",
+        username,
+        firstName,
+        coverage,
+        channel,
+        family,
+        completedIds,
+        updatedAt: now,
+      };
+      if (!existing.exists) completeDoc.createdAt = now;
+
+      const noteDoc = {
+        schemaVersion: 1,
+        source: "power-up",
+        type: "power-up.setup_complete",
+        title: copy.title,
+        body: copy.body,
+        href: "https://powerup.wearetnv.com/associates.html",
+        updatedAt: now,
+        payload: {
+          completeId,
+          firstName,
+          vName: firstName,
+          coverage,
+          channel,
+          family,
+          completedIds,
+        },
+      };
+      if (!existing.exists) {
+        noteDoc.createdAt = now;
+        noteDoc.read = false;
+        noteDoc.readAt = null;
+      }
+
+      const batch = db.batch();
+      batch.set(completeRef, completeDoc, { merge: true });
+      batch.set(noteRef, noteDoc, { merge: true });
+      await batch.commit();
+
+      return res.status(200).json({ ok: true, completeId, updated: existing.exists });
+    } catch (error) {
+      console.error("[submitPowerUpComplete] error:", error);
+      return res.status(200).json({ ok: false, error: "write_failed" });
+    }
+  }
+);
+
+
+// ─── 6. B2B PROSPECT SHORT LINKS (Licensed Agent portal + future sites) ─────
+// APPEND ONLY — do not alter mighty* / getAffiliate above.
+// Collection: prospectLinks/{code}
+// Public site map by siteId (expand as new B2B funnels launch)
+
+const PROSPECT_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const PROSPECT_CODE_LEN = 6;
+
+/** Public origin for short URLs by siteId */
+const PROSPECT_SITE_BASES = {
+  "licensed-agent-portal": "https://ls.wearetnv.com",
+  "employer-benefits-portal": "https://eb.wearetnv.com",
+  "real-estate": "https://realestate.wearetnv.com",
+  "financial-professional": "https://financial.wearetnv.com",
+};
+const DEFAULT_PROSPECT_SITE_BASE = "https://ls.wearetnv.com";
+
+function prospectSiteBase(siteId) {
+  return PROSPECT_SITE_BASES[siteId] || DEFAULT_PROSPECT_SITE_BASE;
+}
+
+function generateProspectCode(length = PROSPECT_CODE_LEN) {
+  const bytes = crypto.randomBytes(length);
+  let out = "";
+  for (let i = 0; i < length; i++) {
+    out += PROSPECT_CODE_CHARS[bytes[i] % PROSPECT_CODE_CHARS.length];
+  }
+  return out;
+}
+
+function isPaidPlanClaim(plan) {
+  const p = String(plan || "").toUpperCase();
+  return p === "PRO" || p === "PLATINUM";
+}
+
+function requirePaidAuth(request) {
+  if (!request.auth) {
+    throw new HttpsError("unauthenticated", "Sign in required.");
+  }
+  if (!isPaidPlanClaim(request.auth.token.plan)) {
+    throw new HttpsError(
+      "permission-denied",
+      "Pro or Platinum membership is required."
+    );
+  }
+  return request.auth.uid;
+}
+
+function serializeProspectLink(code, data) {
+  const siteId = data.siteId || "licensed-agent-portal";
+  const status = data.status || "active";
+  const createdAt = data.createdAt?.toDate
+    ? data.createdAt.toDate().toISOString()
+    : data.createdAt || null;
+  const lastOpenedAt = data.lastOpenedAt?.toDate
+    ? data.lastOpenedAt.toDate().toISOString()
+    : data.lastOpenedAt || null;
+  return {
+    code,
+    shortUrl: `${prospectSiteBase(siteId)}/${code}`,
+    siteId,
+    status,
+    prospectName: data.prospectName || "",
+    agencyName: data.agencyName || "",
+    prospectTitle: data.prospectTitle || "",
+    prospectCity: data.prospectCity || "",
+    customNote: data.customNote || "",
+    affiliateUsername: data.affiliateUsername || "",
+    openCount: Number(data.openCount) || 0,
+    createdAt,
+    lastOpenedAt,
+  };
+}
+
+/**
+ * Callable: createProspectLink
+ * Auth required. PRO / PLATINUM only.
+ * Data: {
+ *   prospectName?, agencyName?, prospectTitle?, prospectCity?, customNote?, siteId?
+ * }
+ * Returns: { shortUrl, code, ... }
+ */
+exports.createProspectLink = onCall(
+  {
+    cors: true,
+  },
+  async (request) => {
+    const uid = requirePaidAuth(request);
+
+    const affiliateSnap = await db.collection("affiliates").doc(uid).get();
+    if (!affiliateSnap.exists) {
+      throw new HttpsError(
+        "failed-precondition",
+        "Claim your affiliate Username on the Links dashboard before creating prospect links."
+      );
+    }
+
+    const affiliate = affiliateSnap.data() || {};
+    if (String(affiliate.status || "").toLowerCase() !== "active") {
+      throw new HttpsError(
+        "failed-precondition",
+        "Your affiliate profile is inactive. Upgrade or re-sign in after plan change."
+      );
+    }
+
+    const affiliateUsername = String(
+      affiliate.legalShieldUsername || ""
+    ).trim();
+    if (!affiliateUsername) {
+      throw new HttpsError(
+        "failed-precondition",
+        "Missing affiliate Username on your profile."
+      );
+    }
+
+    const prospectName = String(request.data?.prospectName || "")
+      .trim()
+      .slice(0, 120);
+    const agencyName = String(request.data?.agencyName || "")
+      .trim()
+      .slice(0, 120);
+    const prospectTitle = String(request.data?.prospectTitle || "")
+      .trim()
+      .slice(0, 120);
+    const prospectCity = String(request.data?.prospectCity || "")
+      .trim()
+      .slice(0, 120);
+    const customNote = String(request.data?.customNote || "")
+      .trim()
+      .slice(0, 280);
+    const siteId = String(request.data?.siteId || "licensed-agent-portal")
+      .trim()
+      .slice(0, 64);
+    if (!PROSPECT_SITE_BASES[siteId]) {
+      throw new HttpsError(
+        "invalid-argument",
+        "Unknown prospect site. Custom short links are only available for B2B portals."
+      );
+    }
+
+    let code = null;
+    let saved = null;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const candidate = generateProspectCode();
+      const ref = db.collection("prospectLinks").doc(candidate);
+      const existing = await ref.get();
+      if (existing.exists) continue;
+      saved = {
+        code: candidate,
+        creatorUid: uid,
+        affiliateUsername,
+        prospectName,
+        agencyName,
+        prospectTitle,
+        prospectCity,
+        customNote,
+        siteId,
+        status: "active",
+        openCount: 0,
+        lastOpenedAt: null,
+        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+      };
+      await ref.set(saved);
+      code = candidate;
+      break;
+    }
+
+    if (!code) {
+      throw new HttpsError("internal", "Could not allocate a short code. Try again.");
+    }
+
+    return {
+      code,
+      shortUrl: `${prospectSiteBase(siteId)}/${code}`,
+      siteId,
+      status: "active",
+      openCount: 0,
+    };
+  }
+);
+
+/**
+ * Callable: listMyProspectLinks
+ * Returns the caller's short links (excludes soft-deleted). Optional siteId filter.
+ * Data: { siteId?, limit? }
+ */
+exports.listMyProspectLinks = onCall(
+  {
+    cors: true,
+  },
+  async (request) => {
+    const uid = requirePaidAuth(request);
+    const siteId = String(request.data?.siteId || "").trim();
+    const limit = Math.min(
+      Math.max(Number(request.data?.limit) || 50, 1),
+      100
+    );
+
+    let query = db
+      .collection("prospectLinks")
+      .where("creatorUid", "==", uid)
+      .orderBy("createdAt", "desc")
+      .limit(limit);
+
+    // Optional site filter (may need composite index with createdAt)
+    if (siteId) {
+      query = db
+        .collection("prospectLinks")
+        .where("creatorUid", "==", uid)
+        .where("siteId", "==", siteId)
+        .orderBy("createdAt", "desc")
+        .limit(limit);
+    }
+
+    const snap = await query.get();
+    const links = [];
+    snap.forEach((doc) => {
+      const data = doc.data() || {};
+      const status = data.status || "active";
+      if (status === "deleted") return;
+      links.push(serializeProspectLink(doc.id, data));
+    });
+
+    return { links };
+  }
+);
+
+/**
+ * Callable: deleteProspectLink
+ * Soft-delete own short link (status → deleted). Resolve will return not found.
+ * Data: { code }
+ */
+exports.deleteProspectLink = onCall(
+  {
+    cors: true,
+  },
+  async (request) => {
+    const uid = requirePaidAuth(request);
+    const code = String(request.data?.code || "")
+      .trim()
+      .toUpperCase();
+    if (!code || !/^[A-Z0-9]{6}$/.test(code)) {
+      throw new HttpsError("invalid-argument", "Invalid short code.");
+    }
+
+    const ref = db.collection("prospectLinks").doc(code);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      throw new HttpsError("not-found", "Short link not found.");
+    }
+    const data = snap.data() || {};
+    if (data.creatorUid !== uid) {
+      throw new HttpsError(
+        "permission-denied",
+        "You can only delete your own short links."
+      );
+    }
+    if (data.status === "deleted") {
+      return { ok: true, code, status: "deleted" };
+    }
+
+    await ref.update({
+      status: "deleted",
+      deletedAt: admin.firestore.FieldValue.serverTimestamp(),
+    });
+
+    return { ok: true, code, status: "deleted" };
+  }
+);
+
+/**
+ * Public GET resolveProspectLink?code=A7X9Q2
+ * Active links only. Increments openCount + lastOpenedAt (cheap counter analytics).
+ */
+exports.resolveProspectLink = onRequest(
+  {
+    cors: true,
+  },
+  async (req, res) => {
+    if (req.method === "OPTIONS") {
+      return res.status(204).send("");
+    }
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return res.status(405).json({ found: false, error: "Method not allowed" });
+    }
+
+    try {
+      let code = String(req.query.code || req.query.c || "").trim().toUpperCase();
+      if (!code && req.path) {
+        const parts = String(req.path).split("/").filter(Boolean);
+        const last = parts[parts.length - 1] || "";
+        if (
+          /^[A-Z0-9]{6}$/i.test(last) &&
+          last.toLowerCase() !== "resolveprospectlink"
+        ) {
+          code = last.toUpperCase();
+        }
+      }
+
+      if (!code || !/^[A-Z0-9]{6}$/.test(code)) {
+        return res.status(200).json({ found: false });
+      }
+
+      const ref = db.collection("prospectLinks").doc(code);
+      const snap = await ref.get();
+      if (!snap.exists) {
+        return res.status(200).json({ found: false });
+      }
+
+      const data = snap.data() || {};
+      const status = data.status || "active";
+      if (status !== "active") {
+        return res.status(200).json({ found: false });
+      }
+
+      // Counter analytics (1 write per open — avoid event docs). Skip HEAD probes.
+      if (req.method === "GET") {
+        try {
+          await ref.update({
+            openCount: admin.firestore.FieldValue.increment(1),
+            lastOpenedAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
+        } catch (incErr) {
+          console.warn(
+            "[resolveProspectLink] openCount increment failed:",
+            incErr.message
+          );
+        }
+      }
+
+      return res.status(200).json({
+        found: true,
+        code,
+        prospectName: data.prospectName || "",
+        agencyName: data.agencyName || "",
+        prospectTitle: data.prospectTitle || "",
+        prospectCity: data.prospectCity || "",
+        customNote: data.customNote || "",
+        affiliateUsername: data.affiliateUsername || "",
+        siteId: data.siteId || "licensed-agent-portal",
+      });
+    } catch (error) {
+      console.error("[resolveProspectLink] error:", error);
+      return res.status(200).json({ found: false });
+    }
+  }
+);
+
+// ─── 7. IDSHIELD BREACH CHECK — LeakCheck Public email proxy ────────────────
+// GET /leakcheckPublicEmail?email=&username=
+// Public API only (no key): https://leakcheck.io/api/public?check={email}
+// Never call Pro / v2. Never store emails. Never return leaked values.
+// Live checks only when ?username= is an active Pro/Platinum affiliate.
+
+const LEAKCHECK_PUBLIC_URL = "https://leakcheck.io/api/public";
+const LEAKCHECK_UA = "TNV-IDShield/1.0 (+https://ids.wearetnv.com)";
+const LEAKCHECK_CACHE_TTL_MS = 10 * 60 * 1000;
+const LEAKCHECK_CACHE_MAX = 200;
+const LEAKCHECK_GAP_MS = 1100;
+const leakCheckCache = new Map();
+let leakCheckNextAt = 0;
+let leakCheckInFlight = 0;
+
+function isPublicEmail(raw) {
+  const email = String(raw || "").trim().toLowerCase();
+  if (!email || email.length > 254) return "";
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return "";
+  return email;
+}
+
+function leakCheckCacheGet(email) {
+  const key = crypto.createHash("sha256").update(email).digest("hex");
+  const hit = leakCheckCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > LEAKCHECK_CACHE_TTL_MS) {
+    leakCheckCache.delete(key);
+    return null;
+  }
+  return hit.payload;
+}
+
+function leakCheckCacheSet(email, payload) {
+  const key = crypto.createHash("sha256").update(email).digest("hex");
+  if (leakCheckCache.size >= LEAKCHECK_CACHE_MAX) {
+    const first = leakCheckCache.keys().next().value;
+    if (first) leakCheckCache.delete(first);
+  }
+  leakCheckCache.set(key, { at: Date.now(), payload });
+}
+
+function sanitizeLeakCheckPublic(body) {
+  if (!body || typeof body !== "object") return null;
+  if (body.success === false) return null;
+  const found = Math.max(0, parseInt(body.found, 10) || 0);
+  const sources = [];
+  if (Array.isArray(body.sources)) {
+    for (const src of body.sources) {
+      if (!src || typeof src !== "object") continue;
+      const name = String(src.name || "")
+        .replace(/[<>]/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 80);
+      if (!name) continue;
+      const dateRaw = String(src.date || "").trim();
+      const date = /^\d{4}-\d{2}$/.test(dateRaw) ? dateRaw : "";
+      sources.push({ name, date });
+      if (sources.length >= 50) break;
+    }
+  }
+  const fields = [];
+  const seen = new Set();
+  if (Array.isArray(body.fields)) {
+    for (const raw of body.fields) {
+      const field = String(raw || "")
+        .toLowerCase()
+        .trim();
+      if (!/^[a-z0-9_]{1,40}$/.test(field)) continue;
+      if (seen.has(field)) continue;
+      seen.add(field);
+      fields.push(field);
+      if (fields.length >= 20) break;
+    }
+  }
+  return { ok: true, found, sources, fields };
+}
+
+exports.leakcheckPublicEmail = onRequest(
+  {
+    cors: true,
+    invoker: "public",
+    region: "us-central1",
+    timeoutSeconds: 15,
+  },
+  async (req, res) => {
+    if (req.method === "OPTIONS") {
+      return res.status(204).send("");
+    }
+    if (req.method === "HEAD") {
+      return res.status(204).send("");
+    }
+    if (req.method !== "GET") {
+      return res.status(405).json({ ok: false, error: "method_not_allowed" });
+    }
+
+    const username = String(req.query.username || "").trim();
+    const email = isPublicEmail(req.query.email);
+    if (!email) {
+      return res.status(400).json({ ok: false, error: "invalid_email" });
+    }
+
+    try {
+      const affiliate = username
+        ? await findActiveAffiliateByUsername(username)
+        : null;
+      if (!affiliate) {
+        return res.status(403).json({ ok: false, error: "referral_required" });
+      }
+      const plan = publicPlanFromAffiliate(affiliate);
+      if (plan !== "pro" && plan !== "platinum") {
+        return res.status(403).json({ ok: false, error: "referral_required" });
+      }
+
+      const cached = leakCheckCacheGet(email);
+      if (cached) {
+        return res.status(200).json(cached);
+      }
+
+      if (leakCheckInFlight >= 4) {
+        return res.status(429).json({ ok: false, error: "busy" });
+      }
+
+      leakCheckInFlight += 1;
+      try {
+        const wait = leakCheckNextAt - Date.now();
+        if (wait > 2500) {
+          return res.status(429).json({ ok: false, error: "busy" });
+        }
+        if (wait > 0) {
+          await new Promise((r) => setTimeout(r, wait));
+        }
+        leakCheckNextAt = Date.now() + LEAKCHECK_GAP_MS;
+
+        const upstream = await axios.get(LEAKCHECK_PUBLIC_URL, {
+          params: { check: email },
+          timeout: 8000,
+          headers: {
+            "User-Agent": LEAKCHECK_UA,
+            Accept: "application/json",
+          },
+          validateStatus: () => true,
+        });
+
+        if (upstream.status === 429) {
+          return res.status(429).json({ ok: false, error: "busy" });
+        }
+        if (upstream.status < 200 || upstream.status >= 300) {
+          console.warn("[leakcheckPublicEmail] upstream status", upstream.status);
+          return res.status(502).json({ ok: false, error: "lookup_failed" });
+        }
+
+        const payload = sanitizeLeakCheckPublic(upstream.data);
+        if (!payload) {
+          return res.status(502).json({ ok: false, error: "lookup_failed" });
+        }
+
+        leakCheckCacheSet(email, payload);
+        return res.status(200).json(payload);
+      } finally {
+        leakCheckInFlight = Math.max(0, leakCheckInFlight - 1);
+      }
+    } catch (error) {
+      const code = error && error.code;
+      if (code === "ECONNABORTED" || code === "ETIMEDOUT") {
+        return res.status(504).json({ ok: false, error: "lookup_failed" });
+      }
+      console.error("[leakcheckPublicEmail] error:", error && error.message);
+      return res.status(502).json({ ok: false, error: "lookup_failed" });
     }
   }
 );

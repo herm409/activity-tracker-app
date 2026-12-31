@@ -56,7 +56,18 @@ No other app should create its own Mighty OAuth application or Admin API plan lo
 
 Manual overrides: Firestore collection `planOverrides`  
 - Doc id = member email (lowercase) **or** Mighty member id  
-- Fields: `{ plan: "PLATINUM", planName: "Override", active: true }`
+- Fields:
+  - `plan`, `planName`, `active`
+  - `reason`: `spouse` | `admin` | `exception` (required)
+  - `sponsorEmail`: paying member, **required when reason is spouse**
+  - `reviewStatus`: `ok` | `needs_review` | `cancelled`
+
+**Reasons**
+- `spouse` — tied to a paying member. Webhook flags the override when that person downgrades / cancels. Host must **Cancel** or **Continue**.
+- `admin` — suite admin access, no subscription, **not** tied to anyone. Never auto-cancelled. Host must **Cancel** or **Continue**.
+- `exception` — special / comp / legacy. Same as admin: human Cancel or Continue only.
+
+Webhook writes `planChangeEvents` (audit log) and `hostNotifications` when something needs review. Prefer the event payload over the Admin API so this does not spend Mighty quota.
 
 ---
 

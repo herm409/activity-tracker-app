@@ -21,6 +21,7 @@ import { DisplayNameModal, OnboardingModal, CutReportModal, ScoringLegendModal, 
 import ReportCard from './components/ReportCard';
 import CoachingToast from './components/CoachingToast';
 import PlanOverridesAdmin from './components/PlanOverridesAdmin';
+import HostOverrideBanner from './components/HostOverrideBanner';
 import { COACHING_REPOSITORY, getTieredMessage } from './utils/coachingRepository';
 import { canAccess } from './utils/planAccess';
 import { isPlanOverridesAdminPath } from './utils/adminConfig';
@@ -1038,6 +1039,7 @@ const AppContent = () => {
                         onSignOut={signOut}
                         onEditName={() => setShowNameModal(true)}
                     />
+                    <HostOverrideBanner db={db} user={user} />
                     <TabBar
                         activeTab={activeTab}
                         setActiveTab={(tab) => { setActiveTab(tab); if (tab !== 'tracker') setQuickAddDate(new Date()); }}
