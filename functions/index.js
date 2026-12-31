@@ -30,6 +30,11 @@ const {
   resolveWebhookPlan,
   shouldFlagSpouseOverride,
 } = require("./webhookPlanLogic");
+const {
+  PAID_PLAN_CONFIG,
+  resolvePlanWithLookup,
+  handleResolvePlanOverrideRequest,
+} = require("./planOverrideResolver");
 
 admin.initializeApp();
 const db = admin.firestore();
@@ -41,6 +46,7 @@ const MIGHTY_SUBDOMAIN = defineSecret("MIGHTY_SUBDOMAIN");
 const MIGHTY_NETWORK_ID = defineSecret("MIGHTY_NETWORK_ID");
 const MIGHTY_ADMIN_API_KEY = defineSecret("MIGHTY_ADMIN_API_KEY");
 const MIGHTY_WEBHOOK_SECRET = defineSecret("MIGHTY_WEBHOOK_SECRET");
+const PLAN_RESOLVER_SECRET = defineSecret("PLAN_RESOLVER_SECRET");
 
 // ─── Constants ─────────────────────────────────────────────────────────────
 const BRIDGE_CALLBACK_URL = "https://mightycallback-vc2epchfzq-uc.a.run.app";
@@ -538,60 +544,125 @@ async function fetchMemberPlans(networkId, memberId, adminApiKey) {
   return plans;
 }
 
+async function lookupOverrideDoc(key) {
+  const k = String(key || "").trim();
+  if (!k) return null;
+  const snap = await db.collection("planOverrides").doc(k).get();
+  if (!snap.exists) return null;
+  return { id: snap.id, ...snap.data() };
+}
+
+async function lookupMemberRecordById(mightyId) {
+  const idStr = String(mightyId || "").trim();
+  if (!idStr) return null;
+  const snap = await db.collection("mightyMembers").doc(idStr).get();
+  if (!snap.exists) return null;
+  return { id: snap.id, ...snap.data() };
+}
+
+async function lookupMemberRecordByEmail(email) {
+  const emailLc = String(email || "").trim().toLowerCase();
+  if (!emailLc) return null;
+  const snap = await db
+    .collection("mightyMembers")
+    .where("email", "==", emailLc)
+    .limit(1)
+    .get();
+  if (snap.empty) return null;
+  const docSnap = snap.docs[0];
+  return { id: docSnap.id, ...docSnap.data() };
+}
+
 /**
- * Resolve final plan: Admin API → planOverrides (email or mightyId).
+ * Look up a sponsor's LIVE paid plan by email (or mightyId) without any Mighty network scan.
+ * Reads mightyMembers (O(1) Firestore query) to find the sponsor's numeric mightyId,
+ * then queries Mighty Admin API /members/{id}/plans directly (single O(1) call) when credentials
+ * are available, falling back to the stored mightyMembers.plan if Admin API is unavailable.
+ */
+async function lookupSponsorLivePlan({ email, mightyId, networkId, adminApiKey }) {
+  let rec = null;
+  if (mightyId) rec = await lookupMemberRecordById(mightyId);
+  if (!rec && email) rec = await lookupMemberRecordByEmail(email);
+  if (!rec) return { found: false };
+
+  const sponsorMightyId = String(rec.id || "").trim();
+  let tier = String(rec.plan || "FREE").toUpperCase();
+  let planName = rec.planName || "Free";
+  const status = rec.status || "ACTIVE";
+
+  if (sponsorMightyId && /^\d+$/.test(sponsorMightyId) && networkId && adminApiKey) {
+    try {
+      const plans = await fetchMemberPlans(networkId, sponsorMightyId, adminApiKey);
+      const mapped = mapPlansToTier(plans);
+      tier = mapped.tier;
+      planName = mapped.planName;
+    } catch (err) {
+      console.log("Sponsor live plan API lookup fell back to mightyMembers:", err.message);
+    }
+  }
+
+  return {
+    found: true,
+    email: String(rec.email || email || "").toLowerCase(),
+    mightyId: sponsorMightyId,
+    tier,
+    status,
+    planName,
+  };
+}
+
+/**
+ * Resolve final plan using the unified planOverrideResolver:
+ * Mighty Admin API -> planOverrides (email first, then mightyId; spouse follows sponsor's live plan).
  */
 async function resolveUserPlan(networkId, member, adminApiKey) {
-  let tier = "FREE";
-  let planName = "Free";
-  let planSource = "default";
+  let ownTier = "FREE";
+  let ownPlanName = "Free";
+  let ownSource = "default";
 
   try {
     if (member.id && /^\d+$/.test(String(member.id))) {
       const plans = await fetchMemberPlans(networkId, member.id, adminApiKey);
       const mapped = mapPlansToTier(plans);
-      tier = mapped.tier;
-      planName = mapped.planName;
-      planSource = "admin-api";
+      ownTier = mapped.tier;
+      ownPlanName = mapped.planName;
+      ownSource = "admin-api";
       console.log(
         "Plans for member",
         member.id,
         ":",
         plans.map((p) => p.name).join(", ") || "(none)",
-        "→",
-        tier
+        "->",
+        ownTier
       );
     }
   } catch (err) {
     console.error("Plan lookup failed:", err.message);
-    planSource = "default-after-error";
+    ownSource = "default-after-error";
   }
 
-  // Manual overrides win (by email or mighty member id)
   try {
-    const keys = [
-      String(member.email || "").toLowerCase(),
-      String(member.id || ""),
-    ].filter(Boolean);
-
-    for (const key of keys) {
-      const doc = await db.collection("planOverrides").doc(key).get();
-      if (doc.exists) {
-        const data = doc.data() || {};
-        if (data.active === false) continue;
-        if (data.plan) {
-          tier = String(data.plan).toUpperCase();
-          planName = data.planName || tier;
-          planSource = `override:${key}`;
-          break;
-        }
-      }
-    }
+    const resolved = await resolvePlanWithLookup({
+      email: member.email || "",
+      mightyId: member.id ? String(member.id) : "",
+      memberStatus: member.status || "",
+      ownPlan: { tier: ownTier, planName: ownPlanName, planSource: ownSource },
+      lookupOverride: lookupOverrideDoc,
+      lookupMemberById: lookupMemberRecordById,
+      lookupSponsor: ({ email, mightyId }) =>
+        lookupSponsorLivePlan({ email, mightyId, networkId, adminApiKey }),
+      config: PAID_PLAN_CONFIG,
+    });
+    return {
+      tier: resolved.plan,
+      planName: resolved.planName,
+      planSource: resolved.planSource,
+      reason: resolved.reason,
+    };
   } catch (err) {
-    console.log("Override check skipped:", err.message);
+    console.log("Override resolver skipped:", err.message);
+    return { tier: ownTier, planName: ownPlanName, planSource: ownSource, reason: "none" };
   }
-
-  return { tier, planName, planSource };
 }
 
 /**
@@ -940,97 +1011,144 @@ exports.mightyWebhook = onRequest(
         onError: (e) => console.error("Webhook plan lookup failed:", e.message),
       });
 
-      const holderOverrides = await loadOverrideDocs([email, mightyMemberId]);
-      const activeHolderOverride = holderOverrides.find(
-        (row) => row.active !== false && row.plan
-      );
+      const memberStatusFromPayload = isMemberGoneEvent(eventType)
+        ? "BANNED"
+        : String(payload.member?.status || payload.user?.status || payload.membership_status || "");
 
+      const sponsorLive = {
+        found: true,
+        email,
+        mightyId: mightyMemberId,
+        tier,
+        status: memberStatusFromPayload || "ACTIVE",
+        planName,
+      };
+
+      // Recompute any linked spouse overrides using the unified resolver so spouses
+      // follow sponsor upgrades/downgrades immediately without signing in.
+      // Never write to planOverrides from code.
       const linked = await findOverridesForSponsor({
         email,
         mightyId: mightyMemberId,
       });
 
-      let flagged = 0;
+      let spousesUpdated = 0;
       for (const override of linked) {
-        if (!shouldFlagSpouseOverride({ eventType, previousTier, tier, override })) {
-          continue;
+        if (normalizeOverrideReason(override.reason) !== "spouse") continue;
+        const spouseEmail = String(override.email || override.id || "").trim().toLowerCase();
+        const spouseMember = await lookupMemberRecordByEmail(spouseEmail);
+        const spouseMightyId = spouseMember ? String(spouseMember.id) : "";
+        const spouseUid = spouseMember ? spouseMember.firebaseUid || null : null;
+
+        let spouseOwnTier = "FREE";
+        let spouseOwnPlanName = "Free";
+        if (spouseMightyId && /^\d+$/.test(spouseMightyId)) {
+          try {
+            const spousePlans = await fetchMemberPlans(networkId, spouseMightyId, adminApiKey);
+            const mappedSpouse = mapPlansToTier(spousePlans);
+            spouseOwnTier = mappedSpouse.tier;
+            spouseOwnPlanName = mappedSpouse.planName;
+          } catch (err) {
+            console.log("Spouse own-plan lookup failed:", err.message);
+          }
         }
-        await flagOverrideForReview(override, {
-          reviewReason: `${email || mightyMemberId} changed ${previousTier} → ${tier}. Cancel or continue ${override.email || override.id}'s spouse override.`,
-          eventType,
-          planBefore: previousTier,
-          planAfter: tier,
+
+        const resolvedSpouse = await resolvePlanWithLookup({
+          email: spouseEmail,
+          mightyId: spouseMightyId,
+          memberStatus: spouseMember?.status || "",
+          ownPlan: { tier: spouseOwnTier, planName: spouseOwnPlanName, planSource: "admin-api" },
+          lookupOverride: async (k) => (k === override.id ? override : lookupOverrideDoc(k)),
+          lookupMemberById: lookupMemberRecordById,
+          lookupSponsor: async () => sponsorLive,
+          config: PAID_PLAN_CONFIG,
         });
-        flagged += 1;
+
+        if (spouseUid) {
+          await admin.auth().setCustomUserClaims(spouseUid, {
+            plan: resolvedSpouse.plan,
+            planName: resolvedSpouse.planName,
+            mightyId: spouseMightyId,
+          });
+          await db.collection("users").doc(spouseUid).set(
+            {
+              plan: resolvedSpouse.plan,
+              planName: resolvedSpouse.planName,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+          try {
+            await syncAffiliateStatusForUid(spouseUid, resolvedSpouse.plan, resolvedSpouse.planName);
+          } catch (err) {
+            console.log("[affiliates] spouse webhook plan sync skipped:", err.message);
+          }
+        }
+
+        if (spouseMightyId) {
+          await db.collection("mightyMembers").doc(spouseMightyId).set(
+            {
+              plan: resolvedSpouse.plan,
+              planName: resolvedSpouse.planName,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+
+        spousesUpdated += 1;
+        console.log(
+          `Webhook recomputed spouse ${spouseEmail} (sponsor ${email || mightyMemberId} -> ${tier}) -> ${resolvedSpouse.plan} (${resolvedSpouse.reason})`
+        );
       }
 
-      // Standing admin / exception: never auto-cancel. Flag only if the
-      // person themselves left the network so a host can Cancel or Continue.
-      if (activeHolderOverride && isMemberGoneEvent(eventType)) {
-        const reason = normalizeOverrideReason(activeHolderOverride.reason);
-        if (reason === "admin" || reason === "exception" || !reason) {
-          await flagOverrideForReview(activeHolderOverride, {
-            reviewReason: `${email || mightyMemberId} left Team NuVision. Cancel or continue this ${reason || "unclassified"} override.`,
-            eventType,
-            planBefore: previousTier,
-            planAfter: tier,
-          });
-          flagged += 1;
-        }
-      }
+      // Resolve the webhook subject's own effective plan via the unified resolver
+      // (admin/exception stays permanent unless banned/suspended/archived; spouse follows sponsor).
+      const resolvedSubject = await resolvePlanWithLookup({
+        email,
+        mightyId: mightyMemberId,
+        memberStatus: memberStatusFromPayload,
+        ownPlan: { tier, planName, planSource },
+        lookupOverride: lookupOverrideDoc,
+        lookupMemberById: lookupMemberRecordById,
+        lookupSponsor: ({ email: spEmail, mightyId: spId }) =>
+          lookupSponsorLivePlan({ email: spEmail, mightyId: spId, networkId, adminApiKey }),
+        config: PAID_PLAN_CONFIG,
+      });
+
+      const effectiveTier = resolvedSubject.plan;
+      const effectivePlanName = resolvedSubject.planName;
 
       await writePlanChangeEvent({
         eventType: eventType || "unknown",
         mightyMemberId,
         email: email || "",
         planBefore: previousTier,
-        planAfter: tier,
-        planName,
-        planSource,
-        flaggedOverrides: flagged,
+        planAfter: effectiveTier,
+        planName: effectivePlanName,
+        planSource: resolvedSubject.planSource,
+        spousesUpdated,
         knownMember: memberDoc.exists,
       });
 
-      if (flagged > 0) {
-        try {
-          await notifyHosts({
-            type: "override_review",
-            title: "Override needs review",
-            message:
-              flagged === 1
-                ? `1 override needs Cancel or Continue after ${email || mightyMemberId} changed ${previousTier} → ${tier}.`
-                : `${flagged} overrides need Cancel or Continue after ${email || mightyMemberId} changed ${previousTier} → ${tier}.`,
-            mightyMemberId,
-            email: email || "",
-          });
-        } catch (err) {
-          console.log("Host notification skipped:", err.message);
-        }
-      }
-
-      // Active override on the member themselves still wins — do not overwrite claims.
-      if (activeHolderOverride) {
-        console.log(
-          `Override active for ${activeHolderOverride.id} (${normalizeOverrideReason(activeHolderOverride.reason) || "unclassified"}) – skipping claims update; flagged=${flagged}`
-        );
-        return res.status(200).send("OK – override active");
-      }
-
       if (!memberDoc.exists) {
         console.log(`No Firebase record for Mighty member ${mightyMemberId}`);
-        return res.status(200).send("OK – unknown member");
+        return res.status(200).send("OK - unknown member");
       }
 
-      await admin.auth().setCustomUserClaims(firebaseUid, {
-        plan: tier,
-        planName,
-        mightyId: mightyMemberId,
-      });
+      if (firebaseUid) {
+        await admin.auth().setCustomUserClaims(firebaseUid, {
+          plan: effectiveTier,
+          planName: effectivePlanName,
+          mightyId: mightyMemberId,
+        });
+      }
 
       await db.collection("mightyMembers").doc(mightyMemberId).set(
         {
-          plan: tier,
-          planName,
+          plan: effectiveTier,
+          planName: effectivePlanName,
+          ...(memberStatusFromPayload ? { status: memberStatusFromPayload } : {}),
           updatedAt: admin.firestore.FieldValue.serverTimestamp(),
         },
         { merge: true }
@@ -1039,25 +1157,74 @@ exports.mightyWebhook = onRequest(
       if (firebaseUid) {
         await db.collection("users").doc(firebaseUid).set(
           {
-            plan: tier,
-            planName,
+            plan: effectiveTier,
+            planName: effectivePlanName,
             updatedAt: admin.firestore.FieldValue.serverTimestamp(),
           },
           { merge: true }
         );
 
         try {
-          await syncAffiliateStatusForUid(firebaseUid, tier, planName);
+          await syncAffiliateStatusForUid(firebaseUid, effectiveTier, effectivePlanName);
         } catch (err) {
           console.log("[affiliates] webhook plan sync skipped:", err.message);
         }
       }
 
-      console.log(`Webhook updated ${mightyMemberId} (${email || "?"}) → ${tier}`);
+      console.log(
+        `Webhook updated ${mightyMemberId} (${email || "?"}) -> ${effectiveTier} (spousesUpdated=${spousesUpdated})`
+      );
       res.status(200).send("OK");
     } catch (error) {
       console.error("Webhook error:", error);
       res.status(500).send("Error");
+    }
+  }
+);
+
+// ─── 3b. SERVER-TO-SERVER READ-ONLY PLAN OVERRIDE RESOLVER ──────────────────
+/**
+ * POST /resolvePlanOverride
+ * Authenticated with Authorization: Bearer <PLAN_RESOLVER_SECRET>.
+ * Never called from a browser (cors: false). Read-only.
+ * Request JSON:  { email?: string, mightyId?: string, memberStatus?: string }
+ * Response JSON: { plan: "FREE"|"PRO"|"PLATINUM", reason: "admin"|"exception"|"spouse"|"none"|"member_denied" }
+ */
+exports.resolvePlanOverride = onRequest(
+  {
+    secrets: [PLAN_RESOLVER_SECRET, MIGHTY_ADMIN_API_KEY, MIGHTY_NETWORK_ID, MIGHTY_SUBDOMAIN],
+    cors: false,
+  },
+  async (req, res) => {
+    try {
+      const networkId =
+        normalizeNetworkId(MIGHTY_NETWORK_ID.value()) || MIGHTY_SUBDOMAIN.value();
+      const adminApiKey = MIGHTY_ADMIN_API_KEY.value();
+
+      const out = await handleResolvePlanOverrideRequest({
+        method: req.method,
+        headers: req.headers || {},
+        body: req.body || {},
+        expectedSecret: PLAN_RESOLVER_SECRET.value(),
+        resolve: ({ email, mightyId, memberStatus }) =>
+          resolvePlanWithLookup({
+            email,
+            mightyId,
+            memberStatus,
+            ownPlan: { tier: "FREE", planName: "Free", planSource: "resolver-endpoint" },
+            lookupOverride: lookupOverrideDoc,
+            lookupMemberById: lookupMemberRecordById,
+            lookupSponsor: ({ email: spEmail, mightyId: spId }) =>
+              lookupSponsorLivePlan({ email: spEmail, mightyId: spId, networkId, adminApiKey }),
+            config: PAID_PLAN_CONFIG,
+          }),
+      });
+
+      res.set("Cache-Control", "no-store");
+      return res.status(out.status).json(out.body);
+    } catch (error) {
+      console.error("resolvePlanOverride error:", error.message);
+      return res.status(500).json({ error: "internal_error" });
     }
   }
 );

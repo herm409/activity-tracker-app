@@ -9,6 +9,7 @@ import {
 } from 'firebase/firestore';
 import { PLANS, PLAN_LABELS } from '../utils/planAccess';
 import { isAdminEmail } from '../utils/adminConfig';
+import { getSpouseEffectiveStatus } from '../utils/spouseEffectivePlan';
 import {
     OVERRIDE_REASONS,
     OVERRIDE_REASON_LABELS,
@@ -54,6 +55,7 @@ function reasonBadgeClass(reason) {
  */
 const PlanOverridesAdmin = ({ db, user, onSignOut }) => {
     const [rows, setRows] = useState([]);
+    const [membersByEmail, setMembersByEmail] = useState({});
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState('');
@@ -68,7 +70,19 @@ const PlanOverridesAdmin = ({ db, user, onSignOut }) => {
         setLoading(true);
         setError('');
         try {
-            const snap = await getDocs(collection(db, 'planOverrides'));
+            const [snap, membersSnap] = await Promise.all([
+                getDocs(collection(db, 'planOverrides')),
+                getDocs(collection(db, 'mightyMembers')).catch(() => null),
+            ]);
+            const memberMap = {};
+            if (membersSnap) {
+                membersSnap.docs.forEach((d) => {
+                    const data = d.data() || {};
+                    const em = String(data.email || '').trim().toLowerCase();
+                    if (em) memberMap[em] = { id: d.id, ...data };
+                });
+            }
+            setMembersByEmail(memberMap);
             const list = snap.docs.map((d) => ({
                 id: d.id,
                 ...d.data(),
@@ -364,7 +378,7 @@ const PlanOverridesAdmin = ({ db, user, onSignOut }) => {
                         <strong>Spouse</strong> access is tied to a paying member and will show
                         here if that person downgrades.{' '}
                         <strong>Admin</strong> and <strong>exception</strong> access are not tied
-                        to anyone — they stay until you <strong>Cancel</strong> or{' '}
+                        to anyone; they stay until you <strong>Cancel</strong> or{' '}
                         <strong>Continue</strong> them.
                     </p>
                 </div>
@@ -603,6 +617,25 @@ const PlanOverridesAdmin = ({ db, user, onSignOut }) => {
                     </section>
                 )}
 
+                {(() => {
+                    const unmatched = rows.filter(
+                        (r) =>
+                            r.active !== false &&
+                            isSpouseOverride(r.reason) &&
+                            !getSpouseEffectiveStatus(r, membersByEmail)?.found
+                    );
+                    if (unmatched.length === 0) return null;
+                    return (
+                        <div className="bg-red-50 border border-red-200 rounded-lg px-4 py-3 text-xs text-red-900 mb-6">
+                            <strong>Unmatched sponsor email ({unmatched.length}):</strong>{' '}
+                            {unmatched
+                                .map((r) => `${r.email || r.id} (sponsor ${r.sponsorEmail || 'missing'})`)
+                                .join(', ')}
+                            . These spouse entries currently resolve to Free unless the member has their own paid plan.
+                        </div>
+                    );
+                })()}
+
                 <div className="bg-white rounded-xl border border-gray-100 shadow-sm overflow-hidden">
                     <div className="px-5 py-3 border-b border-gray-100 flex items-center justify-between">
                         <h2 className="text-sm font-bold text-gray-800">
@@ -620,6 +653,7 @@ const PlanOverridesAdmin = ({ db, user, onSignOut }) => {
                                 <OverrideRow
                                     key={row.id}
                                     row={row}
+                                    spouseStatus={getSpouseEffectiveStatus(row, membersByEmail)}
                                     onEdit={() => startEdit(row)}
                                     onContinue={
                                         isStandingOverride(row.reason) && row.active !== false
@@ -759,6 +793,7 @@ function ReviewRow({
 
 function OverrideRow({
     row,
+    spouseStatus = null,
     showStandingActions = false,
     onEdit,
     onContinue,
@@ -795,6 +830,17 @@ function OverrideRow({
                     {isSpouseOverride(row.reason) && row.sponsorEmail && (
                         <span className="text-[11px] text-gray-400">
                             tied to {row.sponsorEmail}
+                        </span>
+                    )}
+                    {spouseStatus && (
+                        <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold border ${
+                                spouseStatus.warning
+                                    ? 'bg-red-50 text-red-800 border-red-200'
+                                    : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            }`}
+                        >
+                            {spouseStatus.label}
                         </span>
                     )}
                     {row.lastReviewedAt && (
