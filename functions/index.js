@@ -21,6 +21,7 @@ const axios = require("axios");
 const crypto = require("crypto");
 const {
   PLAN_IDS,
+  isDeniedStatus,
   mapPlansToTier,
   planRank,
   normalizeOverrideReason,
@@ -35,6 +36,13 @@ const {
   resolvePlanWithLookup,
   handleResolvePlanOverrideRequest,
 } = require("./planOverrideResolver");
+const {
+  computeAffiliateStatus,
+  mapPlanReasonForLookup,
+  formatLookupResult,
+  handleSyncAlwaysOpenGiftsRequest,
+  handleLookupAffiliateByMightyIdRequest,
+} = require("./alwaysOpenGiftLogic");
 
 admin.initializeApp();
 const db = admin.firestore();
@@ -47,6 +55,8 @@ const MIGHTY_NETWORK_ID = defineSecret("MIGHTY_NETWORK_ID");
 const MIGHTY_ADMIN_API_KEY = defineSecret("MIGHTY_ADMIN_API_KEY");
 const MIGHTY_WEBHOOK_SECRET = defineSecret("MIGHTY_WEBHOOK_SECRET");
 const PLAN_RESOLVER_SECRET = defineSecret("PLAN_RESOLVER_SECRET");
+const TNV_AO_GIFT_SYNC_SECRET = defineSecret("TNV_AO_GIFT_SYNC_SECRET");
+const TNV_AFFILIATE_LOOKUP_SECRET = defineSecret("TNV_AFFILIATE_LOOKUP_SECRET");
 
 // ─── Constants ─────────────────────────────────────────────────────────────
 const BRIDGE_CALLBACK_URL = "https://mightycallback-vc2epchfzq-uc.a.run.app";
@@ -666,17 +676,34 @@ async function resolveUserPlan(networkId, member, adminApiKey) {
 }
 
 /**
- * Keep affiliates/{uid}.status in sync with plan.
- * Only PRO / PLATINUM → "active"; everything else → "inactive".
+ * Read alwaysOpenGifts/{mightyId} (server-only).
+ * Fail-safe: if the read fails, return false so sign-in never breaks.
+ */
+async function readAlwaysOpenGift(mightyId) {
+  const idStr = String(mightyId || "").trim();
+  if (!idStr) return false;
+  try {
+    const snap = await db.collection("alwaysOpenGifts").doc(idStr).get();
+    return Boolean(snap.exists && snap.data()?.gift === true);
+  } catch (err) {
+    console.log("[alwaysOpenGifts] read failed, defaulting aoGift=false:", err.message);
+    return false;
+  }
+}
+
+/**
+ * Keep affiliates/{uid}.status in sync with plan and Always Open gift flag.
+ * PRO / PLATINUM / aoGift -> "active" (unless member is suspended/banned/archived/PAST_DUE).
+ * Gift-only members keep plan = "FREE".
  * Associates never toggle status manually.
  */
-async function syncAffiliateStatusForUid(firebaseUid, tier, planName) {
+async function syncAffiliateStatusForUid(firebaseUid, tier, planName, { aoGift = false, memberStatus = "" } = {}) {
   if (!firebaseUid) return;
   const ref = db.collection("affiliates").doc(firebaseUid);
   const snap = await ref.get();
   if (!snap.exists) return;
 
-  const status = tier === "PRO" || tier === "PLATINUM" ? "active" : "inactive";
+  const status = computeAffiliateStatus(tier, aoGift, memberStatus);
   const plan =
     tier === "PLATINUM" || tier === "PRO" || tier === "FREE" ? tier : "FREE";
   await ref.set(
@@ -689,10 +716,10 @@ async function syncAffiliateStatusForUid(firebaseUid, tier, planName) {
     },
     { merge: true }
   );
-  console.log(`[affiliates] status sync uid=${firebaseUid} → ${status}`);
+  console.log(`[affiliates] status sync uid=${firebaseUid} -> ${status} (plan=${plan}, aoGift=${Boolean(aoGift)})`);
 }
 
-async function upsertFirebaseUser(member, tier, planName) {
+async function upsertFirebaseUser(member, tier, planName, { aoGift = false, memberStatus = "" } = {}) {
   let firebaseUser;
   try {
     firebaseUser = await admin.auth().getUserByEmail(member.email);
@@ -704,10 +731,12 @@ async function upsertFirebaseUser(member, tier, planName) {
     });
   }
 
+  const effectiveGift = isDeniedStatus(memberStatus) ? false : Boolean(aoGift);
   const claims = {
     plan: tier,
     planName,
     mightyId: String(member.id),
+    aoGift: effectiveGift,
   };
 
   await admin.auth().setCustomUserClaims(firebaseUser.uid, claims);
@@ -736,11 +765,14 @@ async function upsertFirebaseUser(member, tier, planName) {
     { merge: true }
   );
 
-  // Affiliate personalization status follows plan automatically
+  // Affiliate personalization status follows plan and Always Open gift automatically
   try {
-    await syncAffiliateStatusForUid(firebaseUser.uid, tier, planName);
+    await syncAffiliateStatusForUid(firebaseUser.uid, tier, planName, {
+      aoGift: effectiveGift,
+      memberStatus,
+    });
   } catch (err) {
-    console.log("[affiliates] plan sync skipped:", err.message);
+    console.log("[affiliates] status sync skipped:", err.message);
   }
 
   return firebaseUser;
@@ -869,12 +901,19 @@ exports.mightyCallback = onRequest(
       );
       console.log("Plan:", tier, planName, "source:", planSource);
 
-      const firebaseUser = await upsertFirebaseUser(member, tier, planName);
+      const rawGift = await readAlwaysOpenGift(member.id);
+      const aoGift = isDeniedStatus(member.status) ? false : rawGift;
+
+      const firebaseUser = await upsertFirebaseUser(member, tier, planName, {
+        aoGift,
+        memberStatus: member.status || "",
+      });
 
       const customToken = await admin.auth().createCustomToken(firebaseUser.uid, {
         plan: tier,
         planName,
         mightyId: String(member.id),
+        aoGift,
       });
 
       // Preserve existing query string on app redirect if present
@@ -1065,10 +1104,13 @@ exports.mightyWebhook = onRequest(
         });
 
         if (spouseUid) {
+          const spouseGiftRaw = await readAlwaysOpenGift(spouseMightyId);
+          const spouseGift = isDeniedStatus(spouseMember?.status) ? false : spouseGiftRaw;
           await admin.auth().setCustomUserClaims(spouseUid, {
             plan: resolvedSpouse.plan,
             planName: resolvedSpouse.planName,
             mightyId: spouseMightyId,
+            aoGift: spouseGift,
           });
           await db.collection("users").doc(spouseUid).set(
             {
@@ -1079,7 +1121,10 @@ exports.mightyWebhook = onRequest(
             { merge: true }
           );
           try {
-            await syncAffiliateStatusForUid(spouseUid, resolvedSpouse.plan, resolvedSpouse.planName);
+            await syncAffiliateStatusForUid(spouseUid, resolvedSpouse.plan, resolvedSpouse.planName, {
+              aoGift: spouseGift,
+              memberStatus: spouseMember?.status || "",
+            });
           } catch (err) {
             console.log("[affiliates] spouse webhook plan sync skipped:", err.message);
           }
@@ -1136,11 +1181,15 @@ exports.mightyWebhook = onRequest(
         return res.status(200).send("OK - unknown member");
       }
 
+      const subjectGiftRaw = await readAlwaysOpenGift(mightyMemberId);
+      const subjectGift = isDeniedStatus(memberStatusFromPayload) ? false : subjectGiftRaw;
+
       if (firebaseUid) {
         await admin.auth().setCustomUserClaims(firebaseUid, {
           plan: effectiveTier,
           planName: effectivePlanName,
           mightyId: mightyMemberId,
+          aoGift: subjectGift,
         });
       }
 
@@ -1165,7 +1214,10 @@ exports.mightyWebhook = onRequest(
         );
 
         try {
-          await syncAffiliateStatusForUid(firebaseUid, effectiveTier, effectivePlanName);
+          await syncAffiliateStatusForUid(firebaseUid, effectiveTier, effectivePlanName, {
+            aoGift: subjectGift,
+            memberStatus: memberStatusFromPayload,
+          });
         } catch (err) {
           console.log("[affiliates] webhook plan sync skipped:", err.message);
         }
@@ -1224,6 +1276,264 @@ exports.resolvePlanOverride = onRequest(
       return res.status(out.status).json(out.body);
     } catch (error) {
       console.error("resolvePlanOverride error:", error.message);
+      return res.status(500).json({ error: "internal_error" });
+    }
+  }
+);
+
+// ─── 3c. ALWAYS OPEN GIFT SYNC (SERVER-TO-SERVER) ──────────────────────────
+/**
+ * POST /syncAlwaysOpenGifts
+ * Auth: Authorization: Bearer <TNV_AO_GIFT_SYNC_SECRET> (cors: false)
+ * Request: { mode: "upsert"|"remove"|"full", gifts: [{ mightyId, email? }] } (max 500)
+ * Response: { ok: true, upserted, removed, affiliatesUpdated, unmatchedMightyIds }
+ */
+exports.syncAlwaysOpenGifts = onRequest(
+  {
+    secrets: [TNV_AO_GIFT_SYNC_SECRET, MIGHTY_ADMIN_API_KEY, MIGHTY_NETWORK_ID, MIGHTY_SUBDOMAIN],
+    cors: false,
+  },
+  async (req, res) => {
+    try {
+      const networkId =
+        normalizeNetworkId(MIGHTY_NETWORK_ID.value()) || MIGHTY_SUBDOMAIN.value();
+      const adminApiKey = MIGHTY_ADMIN_API_KEY.value();
+
+      const syncAffiliateForMightyId = async (mightyId, isGiftNow) => {
+        const affSnap = await db.collection("affiliates").where("mightyId", "==", mightyId).get();
+        if (affSnap.empty) return { matched: false, updated: 0 };
+
+        const memberRec = await lookupMemberRecordById(mightyId);
+        const memberStatus = String(memberRec?.status || "");
+        const memberEmail = String(memberRec?.email || "").trim().toLowerCase();
+        const firebaseUid = memberRec?.firebaseUid || null;
+
+        let resolvedPlan = String(memberRec?.plan || "FREE").toUpperCase();
+        let resolvedPlanName = memberRec?.planName || "Free";
+
+        if (!isGiftNow) {
+          let ownTier = resolvedPlan;
+          let ownPlanName = resolvedPlanName;
+          if (/^\d+$/.test(mightyId) && networkId && adminApiKey) {
+            try {
+              const plans = await fetchMemberPlans(networkId, mightyId, adminApiKey);
+              const mapped = mapPlansToTier(plans);
+              ownTier = mapped.tier;
+              ownPlanName = mapped.planName;
+            } catch (err) {
+              console.log("[syncAlwaysOpenGifts] Admin API plan recheck fell back to mightyMembers:", err.message);
+            }
+          }
+          const resolved = await resolvePlanWithLookup({
+            email: memberEmail,
+            mightyId,
+            memberStatus,
+            ownPlan: { tier: ownTier, planName: ownPlanName, planSource: "sync-always-open-gifts" },
+            lookupOverride: lookupOverrideDoc,
+            lookupMemberById: lookupMemberRecordById,
+            lookupSponsor: ({ email: spEmail, mightyId: spId }) =>
+              lookupSponsorLivePlan({ email: spEmail, mightyId: spId, networkId, adminApiKey }),
+            config: PAID_PLAN_CONFIG,
+          });
+          resolvedPlan = resolved.plan;
+          resolvedPlanName = resolved.planName;
+        }
+
+        const effectiveGift = isDeniedStatus(memberStatus) ? false : Boolean(isGiftNow);
+        const nextStatus = computeAffiliateStatus(resolvedPlan, effectiveGift, memberStatus);
+
+        let updated = 0;
+        for (const docSnap of affSnap.docs) {
+          await docSnap.ref.set(
+            {
+              status: nextStatus,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+              updatedBy: "system:ao-gift-sync",
+            },
+            { merge: true }
+          );
+          updated += 1;
+        }
+
+        if (firebaseUid) {
+          try {
+            await admin.auth().setCustomUserClaims(firebaseUid, {
+              plan: resolvedPlan,
+              planName: resolvedPlanName,
+              mightyId,
+              aoGift: effectiveGift,
+            });
+          } catch (err) {
+            console.log("[syncAlwaysOpenGifts] claims refresh skipped:", err.message);
+          }
+        }
+
+        return { matched: true, updated };
+      };
+
+      const out = await handleSyncAlwaysOpenGiftsRequest({
+        method: req.method,
+        headers: req.headers || {},
+        body: req.body || {},
+        expectedSecret: TNV_AO_GIFT_SYNC_SECRET.value(),
+        applySync: async ({ mode, gifts }) => {
+          let upserted = 0;
+          let removed = 0;
+          let affiliatesUpdated = 0;
+          const unmatchedSet = new Set();
+
+          if (mode === "upsert") {
+            for (const g of gifts) {
+              await db.collection("alwaysOpenGifts").doc(g.mightyId).set(
+                {
+                  gift: true,
+                  source: "always-open",
+                  ...(g.email ? { email: g.email } : {}),
+                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+              upserted += 1;
+              const r = await syncAffiliateForMightyId(g.mightyId, true);
+              affiliatesUpdated += r.updated;
+              if (!r.matched) unmatchedSet.add(g.mightyId);
+            }
+          } else if (mode === "remove") {
+            for (const g of gifts) {
+              await db.collection("alwaysOpenGifts").doc(g.mightyId).delete();
+              removed += 1;
+              const r = await syncAffiliateForMightyId(g.mightyId, false);
+              affiliatesUpdated += r.updated;
+              if (!r.matched) unmatchedSet.add(g.mightyId);
+            }
+          } else if (mode === "full") {
+            const existingSnap = await db.collection("alwaysOpenGifts").get();
+            const keep = new Set(gifts.map((g) => g.mightyId));
+
+            for (const g of gifts) {
+              await db.collection("alwaysOpenGifts").doc(g.mightyId).set(
+                {
+                  gift: true,
+                  source: "always-open",
+                  ...(g.email ? { email: g.email } : {}),
+                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                },
+                { merge: true }
+              );
+              upserted += 1;
+              const r = await syncAffiliateForMightyId(g.mightyId, true);
+              affiliatesUpdated += r.updated;
+              if (!r.matched) unmatchedSet.add(g.mightyId);
+            }
+
+            for (const docSnap of existingSnap.docs) {
+              if (keep.has(docSnap.id)) continue;
+              await docSnap.ref.delete();
+              removed += 1;
+              const r = await syncAffiliateForMightyId(docSnap.id, false);
+              affiliatesUpdated += r.updated;
+              if (!r.matched) unmatchedSet.add(docSnap.id);
+            }
+          }
+
+          return {
+            upserted,
+            removed,
+            affiliatesUpdated,
+            unmatchedMightyIds: [...unmatchedSet],
+          };
+        },
+      });
+
+      res.set("Cache-Control", "no-store");
+      return res.status(out.status).json(out.body);
+    } catch (error) {
+      console.error("syncAlwaysOpenGifts error:", error.message);
+      return res.status(500).json({ error: "internal_error" });
+    }
+  }
+);
+
+// ─── 3d. AFFILIATE LOOKUP BY MIGHTY ID (SERVER-TO-SERVER) ──────────────────
+/**
+ * POST /lookupAffiliateByMightyId
+ * Auth: Authorization: Bearer <TNV_AFFILIATE_LOOKUP_SECRET> (cors: false)
+ * Request: { mightyIds: ["123", ...] } (max 200) OR { affiliateId: "<uid>", mightyId: "123" }
+ * Response: { results: [{ mightyId, found, affiliateId, legalShieldUsername, affiliateStatus, plan, planReason, aoGift, matchCount, eligible, affiliateIds? }] }
+ * Never returns email, phone, photoUrl, or corporateUsername.
+ */
+exports.lookupAffiliateByMightyId = onRequest(
+  {
+    secrets: [TNV_AFFILIATE_LOOKUP_SECRET, MIGHTY_ADMIN_API_KEY, MIGHTY_NETWORK_ID, MIGHTY_SUBDOMAIN],
+    cors: false,
+  },
+  async (req, res) => {
+    try {
+      const networkId =
+        normalizeNetworkId(MIGHTY_NETWORK_ID.value()) || MIGHTY_SUBDOMAIN.value();
+      const adminApiKey = MIGHTY_ADMIN_API_KEY.value();
+
+      const buildRowForMatches = async (mightyId, matches) => {
+        const [memberRec, aoGift] = await Promise.all([
+          lookupMemberRecordById(mightyId),
+          readAlwaysOpenGift(mightyId),
+        ]);
+        const memberStatus = String(memberRec?.status || "");
+        const memberEmail = String(memberRec?.email || "").trim().toLowerCase();
+        const ownTier = String(memberRec?.plan || "FREE").toUpperCase();
+        const ownPlanName = memberRec?.planName || "Free";
+
+        const resolved = await resolvePlanWithLookup({
+          email: memberEmail,
+          mightyId,
+          memberStatus,
+          ownPlan: { tier: ownTier, planName: ownPlanName, planSource: "mightyMembers" },
+          lookupOverride: lookupOverrideDoc,
+          lookupMemberById: lookupMemberRecordById,
+          lookupSponsor: ({ email: spEmail, mightyId: spId }) =>
+            lookupSponsorLivePlan({ email: spEmail, mightyId: spId, networkId, adminApiKey }),
+          config: PAID_PLAN_CONFIG,
+        });
+
+        return formatLookupResult({
+          mightyId,
+          matches,
+          plan: resolved.plan,
+          planReason: mapPlanReasonForLookup(resolved),
+          aoGift,
+          memberStatus,
+        });
+      };
+
+      const out = await handleLookupAffiliateByMightyIdRequest({
+        method: req.method,
+        headers: req.headers || {},
+        body: req.body || {},
+        expectedSecret: TNV_AFFILIATE_LOOKUP_SECRET.value(),
+        lookupMany: async (mightyIds) => {
+          const results = [];
+          for (const id of mightyIds) {
+            const snap = await db.collection("affiliates").where("mightyId", "==", id).get();
+            const matches = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+            results.push(await buildRowForMatches(id, matches));
+          }
+          return results;
+        },
+        lookupPinned: async ({ affiliateId, mightyId }) => {
+          const snap = await db.collection("affiliates").doc(affiliateId).get();
+          const data = snap.exists ? snap.data() || {} : null;
+          const matches =
+            data && String(data.mightyId || "").trim() === mightyId
+              ? [{ id: snap.id, ...data }]
+              : [];
+          return buildRowForMatches(mightyId, matches);
+        },
+      });
+
+      res.set("Cache-Control", "no-store");
+      return res.status(out.status).json(out.body);
+    } catch (error) {
+      console.error("lookupAffiliateByMightyId error:", error.message);
       return res.status(500).json({ error: "internal_error" });
     }
   }
