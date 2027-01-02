@@ -1,3 +1,4 @@
+// STALE. DO NOT DEPLOY. Canonical rules: /Volumes/Herms Drive/TNV Apps/apps/game-plan/vite_app/firebase/firestore.rules
 rules_version = '2';
 
 service cloud.firestore {
