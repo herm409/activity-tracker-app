@@ -1,4 +1,8 @@
 rules_version = '2';
+// SHARED SUITE RULES for activitytracker-e2b7a.
+// Canonical copy: apps/game-plan/vite_app/firebase/firestore.rules
+// Never deploy an OnPar-only subset — that blocks Game Plan, Personal Links
+// (affiliates/{uid}), Zoom, Groups, and the rest of the suite.
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -13,35 +17,384 @@ service cloud.firestore {
       return request.auth.uid == userId;
     }
 
+    // Host admin allow-list (keep in sync with src/utils/adminConfig.js)
+    function isAdmin() {
+      return isAuthenticated()
+        && request.auth.token.email is string
+        && request.auth.token.email.matches('(?i)^(htjakd@gmail\\.com|herman@freedombychoice\\.com)$');
+    }
+
+    // Plan overrides for spouse / household / admin / exception access (admin only)
+    // Doc id = lowercased email (or mighty id). Bridge reads these on login.
+    match /planOverrides/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    // Mighty plan-change log written by mightyWebhook (Admin SDK). Hosts can read.
+    match /planChangeEvents/{eventId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // In-app host alerts when an override needs Cancel or Continue.
+    match /hostNotifications/{noteId} {
+      allow read, update: if isAdmin();
+      allow create, delete: if isAdmin();
+    }
+
+    // RetentionGuard legacy premium grants (doc id = lowercased email).
+    // Users may read only their own email doc; admins manage imports.
+    match /retentionLegacyPremium/{emailId} {
+      allow read: if isAuthenticated()
+                  && (isAdmin()
+                      || (request.auth.token.email is string
+                          && emailId == request.auth.token.email.lower()));
+      allow write: if isAdmin();
+      allow list: if isAdmin();
+    }
+
+    // PC Tracker legacy premium grants (doc id = lowercased email).
+    // Unlocks Focus Zone for pre-Mighty paid members after email merge.
+    match /pcLegacyPremium/{emailId} {
+      allow read: if isAuthenticated()
+                  && (isAdmin()
+                      || (request.auth.token.email is string
+                          && emailId == request.auth.token.email.lower()));
+      allow write: if isAdmin();
+      allow list: if isAdmin();
+    }
+
+    // ─── Affiliate Personalization (Option B) ─────────────────────────────
+    // Collection: affiliates/{uid}  (document ID = Firebase Auth UID)
+    // Public landing pages MUST use Cloud Function getAffiliate — never client reads.
+    // legalShieldUsername is permanent after claim (associates cannot change it).
+    // status is plan-driven (PRO/PLATINUM → active); associates cannot set it freely.
+
+    function isPaidPlan() {
+      return isAuthenticated()
+        && request.auth.token.plan in ['PRO', 'PLATINUM'];
+    }
+
+    function isPlatinumPlan() {
+      return isAuthenticated()
+        && request.auth.token.plan == 'PLATINUM';
+    }
+
+    function affiliateStatusFromPlan() {
+      return isPaidPlan() ? 'active' : 'inactive';
+    }
+
+    function validAffiliateCreate() {
+      let d = request.resource.data;
+      return d.keys().hasAll([
+            'uid', 'legalShieldUsername', 'legalShieldUsernameLower',
+            'fullName', 'phone', 'email', 'status', 'planSnapshot',
+            'createdAt', 'updatedAt', 'updatedBy'
+          ])
+        && d.uid == request.auth.uid
+        && d.legalShieldUsername is string
+        && d.legalShieldUsername.size() >= 2
+        && d.legalShieldUsername.size() <= 64
+        && d.legalShieldUsername == d.legalShieldUsername.lower()
+        && d.legalShieldUsername.matches('^[a-z0-9][a-z0-9_\\-]{1,63}$')
+        && d.legalShieldUsernameLower is string
+        && d.legalShieldUsernameLower == d.legalShieldUsername.lower()
+        && d.fullName is string
+        && d.fullName.size() >= 2
+        && d.fullName.size() <= 120
+        && d.phone is string
+        && d.phone.size() >= 7
+        && d.phone.size() <= 32
+        && d.email is string
+        && d.email.size() >= 3
+        && d.status == affiliateStatusFromPlan()
+        && d.planSnapshot is string
+        && d.updatedBy == request.auth.uid
+        && (!('corporateUsername' in d)
+            || d.corporateUsername == null
+            || (d.corporateUsername is string && d.corporateUsername.size() <= 64))
+        && (!('plan' in d)
+            || d.plan == null
+            || d.plan in ['FREE', 'PRO', 'PLATINUM'])
+        && (!('photoUrl' in d) || d.photoUrl == null || d.photoUrl == '')
+        && (!('hubLinks' in d) || d.hubLinks == null
+            || (d.hubLinks is list && d.hubLinks.size() == 0));
+    }
+
+    function validHttpsPhotoUrl(url) {
+      return url is string
+        && url.size() >= 12
+        && url.size() <= 2048
+        && url.matches('^https://.+$');
+    }
+
+    function photoUrlUpdateOk() {
+      let d = request.resource.data;
+      let prev = resource.data;
+      let nextHas = 'photoUrl' in d && d.photoUrl is string && d.photoUrl.size() > 0;
+      let prevHas = 'photoUrl' in prev && prev.photoUrl is string && prev.photoUrl.size() > 0;
+      return (nextHas && prevHas && d.photoUrl == prev.photoUrl)
+        ? validHttpsPhotoUrl(d.photoUrl)
+        : nextHas
+          ? (isPlatinumPlan() && validHttpsPhotoUrl(d.photoUrl))
+          : prevHas
+            ? isPlatinumPlan()
+            : true;
+    }
+
+    function hubLinksUpdateOk() {
+      let d = request.resource.data;
+      let prev = resource.data;
+      let nextHas = 'hubLinks' in d && d.hubLinks is list;
+      let prevHas = 'hubLinks' in prev && prev.hubLinks is list;
+      return (nextHas && prevHas && d.hubLinks == prev.hubLinks)
+        ? (d.hubLinks.size() <= 8)
+        : nextHas
+          ? (isPlatinumPlan() && d.hubLinks.size() <= 8)
+          : prevHas
+            ? isPlatinumPlan()
+            : true;
+    }
+
+    function validAffiliateOwnerUpdate() {
+      let d = request.resource.data;
+      let prev = resource.data;
+      return d.uid == prev.uid
+        && d.uid == request.auth.uid
+        // legalShieldUsername is permanent after claim
+        && d.legalShieldUsername == prev.legalShieldUsername
+        && d.legalShieldUsernameLower == prev.legalShieldUsernameLower
+        && d.fullName is string
+        && d.fullName.size() >= 2
+        && d.fullName.size() <= 120
+        && d.phone is string
+        && d.phone.size() >= 7
+        && d.phone.size() <= 32
+        && d.email is string
+        && d.email.size() >= 3
+        // status always re-derived from current plan claim (never free-form toggle)
+        && d.status == affiliateStatusFromPlan()
+        && d.planSnapshot is string
+        && d.updatedBy == request.auth.uid
+        && (!('corporateUsername' in d)
+            || d.corporateUsername == null
+            || (d.corporateUsername is string && d.corporateUsername.size() <= 64))
+        && (!('plan' in d)
+            || d.plan == null
+            || d.plan in ['FREE', 'PRO', 'PLATINUM'])
+        && photoUrlUpdateOk()
+        && hubLinksUpdateOk();
+    }
+
+    match /affiliates/{uid} {
+      // Owner / admin: full profile read.
+      // Paid members may also read legacy placeholders (needed to adopt Username on claim).
+      allow read: if isAuthenticated()
+                  && (isOwner(uid)
+                      || isAdmin()
+                      || (isPaidPlan() && resource.data.isLegacy == true));
+
+      // Owner: create own profile once (doc id must match auth uid)
+      allow create: if isAuthenticated()
+                    && isOwner(uid)
+                    && isPaidPlan()
+                    && validAffiliateCreate();
+
+      // Owner: edit contact fields only; username locked; status from plan
+      allow update: if isAuthenticated()
+                    && isOwner(uid)
+                    && validAffiliateOwnerUpdate();
+
+      // Admin: full read/write for support (can fix typos except prefer username permanence)
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+
+      // PRO/PLATINUM may delete a legacy placeholder only when adopting that Username
+      // onto their real Auth UID (see claimAffiliateProfile transfer path).
+      allow delete: if isAuthenticated()
+                    && isPaidPlan()
+                    && resource.data.isLegacy == true;
+
+      // Cloud Functions (Admin SDK) bypass rules entirely.
+      // Unauthenticated / public clients: no access.
+    }
+
+    // Username reservation — enforces one legalShieldUsername across all UIDs.
+    // Doc id = lowercased legalShieldUsername.
+    // Created at claim time; permanent (no delete by associate).
+    // Legacy Sheet imports set isLegacy: true so the rightful associate can claim.
+    match /affiliateUsernames/{usernameLower} {
+      // Any signed-in user can GET a single reservation doc so claim UX can
+      // detect "already taken" (case-insensitive). List remains admin-only.
+      // Admin create/update is required so host can move a reservation to a
+      // new slug (associate create requires uid == request.auth.uid).
+      allow get: if isAuthenticated();
+      allow list: if isAdmin();
+      allow create: if (isAdmin()
+                        && request.resource.data.uid is string
+                        && request.resource.data.legalShieldUsername is string
+                        && usernameLower == request.resource.data.legalShieldUsername.lower())
+                    || (isAuthenticated()
+                    && isPaidPlan()
+                    && request.resource.data.uid == request.auth.uid
+                    && request.resource.data.legalShieldUsername is string
+                    && request.resource.data.legalShieldUsername == request.resource.data.legalShieldUsername.lower()
+                    && request.resource.data.legalShieldUsername.matches('^[a-z0-9][a-z0-9_\\-]{1,63}$')
+                    && usernameLower == request.resource.data.legalShieldUsername.lower());
+      allow update: if (isAdmin()
+                        && request.resource.data.uid is string
+                        && request.resource.data.legalShieldUsername is string
+                        && usernameLower == request.resource.data.legalShieldUsername.lower())
+                    || (isAuthenticated()
+                    && isPaidPlan()
+                    && resource.data.isLegacy == true
+                    && request.resource.data.uid == request.auth.uid
+                    && request.resource.data.legalShieldUsername is string
+                    && usernameLower == request.resource.data.legalShieldUsername.lower()
+                    && request.resource.data.isLegacy == false);
+      allow delete: if isAdmin();
+    }
+
+    // OnPar Join/Leave: self-roster only. Do not restore "any signed-in user
+    // may rewrite any team / invite code".
+    function teamSelfRosterJoin() {
+      let prev = resource.data;
+      let next = request.resource.data;
+      return 'roster' in prev
+        && 'roster' in next
+        && next.diff(prev).affectedKeys().hasOnly(['roster'])
+        && !(request.auth.uid in prev.roster)
+        && request.auth.uid in next.roster
+        && next.roster.diff(prev.roster).affectedKeys().hasOnly([request.auth.uid]);
+    }
+
+    function teamSelfRosterLeave() {
+      let prev = resource.data;
+      let next = request.resource.data;
+      return 'roster' in prev
+        && 'roster' in next
+        && next.diff(prev).affectedKeys().hasOnly(['roster'])
+        && request.auth.uid in prev.roster
+        && !(request.auth.uid in next.roster)
+        && prev.roster.diff(next.roster).affectedKeys().hasOnly([request.auth.uid]);
+    }
+
+    function teamCreatorInitRoster() {
+      let prev = resource.data;
+      let next = request.resource.data;
+      return prev.creatorId == request.auth.uid
+        && !('roster' in prev)
+        && 'roster' in next
+        && next.diff(prev).affectedKeys().hasOnly(['roster'])
+        && request.auth.uid in next.roster
+        && next.roster.keys().hasOnly([request.auth.uid]);
+    }
+
     match /artifacts/{appId} {
-      // User Data
+      // User Data (Activity Tracker, PC Tracker, RetentionGuard, etc.)
       match /users/{userId} {
+        // Owner full access to their user doc and ALL nested data
+        // (uploadedCsvs, report_chunks, userProfile, activities, hotlist, …)
         allow read, write: if isAuthenticated() && isOwner(userId);
-        
-        match /activities/{activityId} {
-            allow read, write: if isAuthenticated() && isOwner(userId);
-        }
-        
-        match /hotlist/{itemId} {
-            allow read, write: if isAuthenticated() && isOwner(userId);
+
+        match /{document=**} {
+          allow read, write: if isAuthenticated() && isOwner(userId);
         }
       }
 
-      // Public Data
+      // ─── TNV Game Plan (gameplan.wearetnv.com / gameplan-v1) ───────────────
+      // Plans are shared by link among authenticated associates.
+      // Hard-delete is owner-only (meta.ownerId). Presence is per-uid under each plan.
+      match /public/data/gameplans/{planId} {
+        allow read: if isAuthenticated();
+        allow create: if isAuthenticated();
+        // Section-merge autosave from any collaborator with the link
+        allow update: if isAuthenticated();
+        // Owner-only permanent delete (legacy docs without ownerId: admin only)
+        allow delete: if isAuthenticated() && (
+          isAdmin()
+          || (
+            'meta' in resource.data
+            && resource.data.meta.keys().hasAny(['ownerId'])
+            && resource.data.meta.ownerId == request.auth.uid
+          )
+        );
+
+        // Live presence: each user may only write/delete their own presence doc
+        match /presence/{uid} {
+          allow read: if isAuthenticated();
+          allow create, update: if isAuthenticated()
+            && request.auth.uid == uid
+            && request.resource.data.uid == request.auth.uid
+            && request.resource.data.lastSeen is number;
+          allow delete: if isAuthenticated() && request.auth.uid == uid;
+        }
+      }
+
+      // RetentionGuard + multi-app user profiles (doc id = Firebase uid)
+      match /user_profiles/{userId} {
+        allow read: if isAuthenticated() && (isOwner(userId) || isAdmin());
+        allow create, update: if isAuthenticated() && (isOwner(userId) || isAdmin());
+        allow delete: if isAdmin();
+        // Admin email search
+        allow list: if isAdmin();
+      }
+
+      // Public Data — OnPar teams: creator + self-roster Join/Leave only
       match /public/data/teams/{teamId} {
         allow read: if isAuthenticated();
-        // Allow write if creating a new team (no constraint for now) or strictly validation 
-        allow write: if isAuthenticated();
+
+        allow create: if isAuthenticated()
+          && request.resource.data.creatorId == request.auth.uid
+          && request.resource.data.name is string
+          && request.resource.data.inviteCode is string
+          && request.resource.data.keys().hasAll(['name', 'inviteCode', 'creatorId', 'roster'])
+          && request.auth.uid in request.resource.data.roster
+          && request.resource.data.roster.keys().hasOnly([request.auth.uid]);
+
+        allow update: if isAuthenticated() && (
+          isAdmin()
+          || (
+            resource.data.creatorId == request.auth.uid
+            && request.resource.data.creatorId == resource.data.creatorId
+            && request.resource.data.inviteCode == resource.data.inviteCode
+          )
+          || teamSelfRosterJoin()
+          || teamSelfRosterLeave()
+          || teamCreatorInitRoster()
+        );
+
+        allow delete: if isAuthenticated() && (
+          isAdmin()
+          || resource.data.creatorId == request.auth.uid
+        );
       }
-      
+
       match /public/data/inviteCodes/{code} {
-        allow read: if isAuthenticated();
-        allow write: if isAuthenticated(); // Needed to create codes
+        allow get: if isAuthenticated();
+        allow list: if isAdmin();
+        allow create: if isAuthenticated()
+          && request.resource.data.keys().hasOnly(['teamId'])
+          && request.resource.data.teamId is string
+          && getAfter(/databases/$(database)/documents/artifacts/$(appId)/public/data/teams/$(request.resource.data.teamId)).data.creatorId == request.auth.uid;
+        allow update: if false;
+        allow delete: if isAuthenticated() && (
+          isAdmin()
+          || !exists(/databases/$(database)/documents/artifacts/$(appId)/public/data/teams/$(resource.data.teamId))
+          || get(/databases/$(database)/documents/artifacts/$(appId)/public/data/teams/$(resource.data.teamId)).data.creatorId == request.auth.uid
+        );
       }
       
       match /public/data/teamMemberStats/{userId} {
         allow read: if isAuthenticated();
         allow write: if isAuthenticated() && isOwner(userId);
+      }
+
+      // RetentionGuard interaction logs (shared within app)
+      match /public/data/interaction_logs/{logId} {
+        allow read, create: if isAuthenticated();
+        allow update, delete: if isAuthenticated()
+          && (resource.data.byUser == request.auth.token.email || isAdmin());
       }
       
       // Leaderboard
@@ -63,6 +416,252 @@ service cloud.firestore {
         allow delete: if isAuthenticated()
                       && resource.data.authorId == request.auth.uid;
       }
+    }
+
+    // ─── Zoom Invite / Recruiting Blitz Tracker (zoom.wearetnv.com) ─────────
+    // Root collections used by the static SPA. Auth = Mighty bridge custom token
+    // (non-anonymous) for multi-device writes; anonymous allowed for public reads.
+
+    function isNonAnonymous() {
+      return isAuthenticated() && request.auth.token.firebase.sign_in_provider != 'anonymous';
+    }
+
+    // Per-user suite doc (doc id = Firebase Auth UID):
+    // - Zoom: trackerData, totals, blitzPoints
+    // - Game Plan: savedPlans, journey / journeyStanding
+    // - Diamond Coach: coachDaily.{yyyy-mm-dd} (Pro/Platinum only writes)
+    // coachDaily is written by suite-daily-coach (user ID token) + may be read by clients.
+    function coachDailyUnchangedOrPaid() {
+      return isPaidPlan()
+        || isAdmin()
+        || !('coachDaily' in request.resource.data)
+        || (resource != null
+            && 'coachDaily' in resource.data
+            && request.resource.data.coachDaily == resource.data.coachDaily);
+    }
+
+    match /users/{userId} {
+      allow read: if isAuthenticated() && isOwner(userId);
+      // Free may write tracker/journey/bookmarks; coachDaily field requires PRO/PLATINUM
+      allow create: if isNonAnonymous()
+                    && isOwner(userId)
+                    && coachDailyUnchangedOrPaid();
+      allow update: if isNonAnonymous()
+                    && isOwner(userId)
+                    && coachDailyUnchangedOrPaid();
+      allow delete: if isNonAnonymous() && isOwner(userId);
+
+      // Fast Start Tracker (per-user recruits data)
+      match /recruits/{document=**} {
+        allow read, write: if isAuthenticated() && isOwner(userId);
+      }
+
+      // ─── CalLink (callink.wearetnv.com) ───────────────────────────────────
+      // Owner-only. FREE plan can use CalLink.
+      // History: users/{uid}/callinkHistory/main  { items: [...], updatedAt }
+      // Media:   users/{uid}/callinkMedia/{id}    { url, name, uploadedAt }
+      // (Subcollections are denied unless matched — parent users/{uid} alone is not enough.)
+      match /callinkHistory/{docId} {
+        allow read, write: if isAuthenticated() && isOwner(userId);
+      }
+
+      match /callinkMedia/{mediaId} {
+        allow read, write: if isAuthenticated() && isOwner(userId);
+      }
+
+      // ─── Group Opportunity Command Center ────────────────────────────────
+      // Owner-only book. PRO/PLATINUM gate is claims.plan (same as suite).
+      // Path: users/{uid}/groups/{groupNumber}[+ /activities/{id}]
+      //       users/{uid}/reportSnapshots/{id}
+      //       users/{uid}/settings/gocc
+      match /groups/{groupNumber} {
+        allow read: if isAuthenticated() && isOwner(userId);
+        allow write: if isAuthenticated() && isOwner(userId) && isPaidPlan();
+        match /activities/{activityId} {
+          allow read: if isAuthenticated() && isOwner(userId);
+          allow write: if isAuthenticated() && isOwner(userId) && isPaidPlan();
+        }
+      }
+      match /reportSnapshots/{snapshotId} {
+        allow read: if isAuthenticated() && isOwner(userId);
+        allow write: if isAuthenticated() && isOwner(userId) && isPaidPlan();
+      }
+      match /settings/{docId} {
+        allow read: if isAuthenticated() && isOwner(userId);
+        allow write: if isAuthenticated() && isOwner(userId) && isPaidPlan();
+      }
+      match /members/{memberNumber} {
+        allow read: if isAuthenticated() && isOwner(userId);
+        allow write: if isAuthenticated() && isOwner(userId) && isPaidPlan();
+      }
+
+      // After-the-meeting takes (feedback.wearetnv.com). Writes via submitMeetingTake only.
+      match /meetingTakes/{takeId} {
+        allow read: if isAuthenticated() && isOwner(userId);
+        allow write: if false;
+      }
+
+      // Power Up setup completes (powerup.wearetnv.com). Writes via submitPowerUpComplete only.
+      match /powerUpCompletes/{completeId} {
+        allow read: if isAuthenticated() && isOwner(userId);
+        allow write: if false;
+      }
+
+      // Suite notification inbox. Hub reads this.
+      // After the Meeting + Power Up complete: Admin SDK only.
+      // Game Plan first-open: recruit may create one notice on the owner's inbox
+      // (doc id planopen_{planId}_{openerUid}). Owner may mark read / archive.
+      function isPlanOpenedNoticeCreate(noteId) {
+        let d = request.resource.data;
+        let p = d.payload;
+        return isAuthenticated()
+               && request.auth.uid != userId
+               && d.keys().hasOnly([
+                    'schemaVersion', 'source', 'type', 'title', 'body', 'href',
+                    'createdAt', 'updatedAt', 'read', 'readAt', 'archived', 'payload'
+                  ])
+               && d.schemaVersion == 1
+               && d.source == 'game-plan'
+               && d.type == 'game-plan.plan_opened'
+               && d.title is string
+               && d.title.size() > 0
+               && d.title.size() <= 160
+               && d.body is string
+               && d.body.size() > 0
+               && d.body.size() <= 400
+               && p is map
+               && p.planId is string
+               && p.planId.size() >= 4
+               && p.planId.size() <= 80
+               && p.planId.matches('^[A-Za-z0-9._-]+$')
+               && d.href is string
+               && d.href == 'https://gameplan.wearetnv.com/?plan=' + p.planId
+               && d.read == false
+               && d.readAt == null
+               && d.archived == false
+               && d.createdAt is timestamp
+               && d.updatedAt is timestamp
+               && p.keys().hasOnly([
+                    'planId', 'planUrl', 'openerUid', 'openerName', 'ownerId', 'recruitName'
+                  ])
+               && p.openerUid == request.auth.uid
+               && p.ownerId == userId
+               && p.planUrl == d.href
+               && p.openerName is string
+               && p.openerName.size() > 0
+               && p.openerName.size() <= 80
+               && p.recruitName is string
+               && p.recruitName.size() <= 80
+               && noteId == 'planopen_' + p.planId + '_' + request.auth.uid
+               && exists(/databases/$(database)/documents/artifacts/gameplan-v1/public/data/gameplans/$(p.planId))
+               && 'meta' in get(/databases/$(database)/documents/artifacts/gameplan-v1/public/data/gameplans/$(p.planId)).data
+               && 'ownerId' in get(/databases/$(database)/documents/artifacts/gameplan-v1/public/data/gameplans/$(p.planId)).data.meta
+               && get(/databases/$(database)/documents/artifacts/gameplan-v1/public/data/gameplans/$(p.planId)).data.meta.ownerId == userId
+               && get(/databases/$(database)/documents/artifacts/gameplan-v1/public/data/gameplans/$(p.planId)).data.meta.ownerId != request.auth.uid;
+      }
+
+      match /notifications/{noteId} {
+        allow read: if isAuthenticated() && isOwner(userId);
+        allow update: if isAuthenticated()
+                      && isOwner(userId)
+                      && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt', 'archived', 'archivedAt']);
+        allow create: if isPlanOpenedNoticeCreate(noteId);
+        allow delete: if false;
+      }
+    }
+
+    // Public leaderboard (Blitz tracker)
+    // Owner writes own row; admin may delete junk / duplicate display names.
+    match /leaderboard/{userId} {
+      allow read: if true;
+      allow create, update: if isNonAnonymous() && isOwner(userId);
+      allow delete: if isNonAnonymous() && (isOwner(userId) || isAdmin());
+    }
+
+    // Org-wide counters (clients increment deltas).
+    // Mighty users may write freely. Guests (anonymous auth) may only update
+    // the counter fields, with a per-write cap so a single client cannot
+    // rewrite the org total. Team totals include every invite, including guests.
+    function systemStatsGuestUpdateSafe() {
+      let d = request.resource.data;
+      let prev = resource.data;
+      let changed = d.diff(prev).affectedKeys();
+      let prevInv = prev.keys().hasAny(['totalInvites']) && prev.totalInvites is int ? prev.totalInvites : 0;
+      let nextInv = d.keys().hasAny(['totalInvites']) && d.totalInvites is int ? d.totalInvites : prevInv;
+      let prevFol = prev.keys().hasAny(['totalFollowUps']) && prev.totalFollowUps is int ? prev.totalFollowUps : 0;
+      let nextFol = d.keys().hasAny(['totalFollowUps']) && d.totalFollowUps is int ? d.totalFollowUps : prevFol;
+      let invDelta = nextInv - prevInv;
+      let folDelta = nextFol - prevFol;
+      return resource != null
+        && changed.hasOnly(['totalInvites', 'totalFollowUps', 'dailyInvites', 'dailyFollowUps', 'lastUpdated'])
+        && nextInv >= 0
+        && nextFol >= 0
+        && invDelta <= 200
+        && invDelta >= -200
+        && folDelta <= 200
+        && folDelta >= -200;
+    }
+
+    match /system_stats/{docId} {
+      allow read: if true;
+      allow write: if isNonAnonymous();
+      allow update: if isAuthenticated() && systemStatsGuestUpdateSafe();
+    }
+
+    // Events + private host channels (channelCode = associate-hosted; org events = admin)
+    // Hosting (create) requires Pro/Platinum — Free can still join/track existing events.
+    // Owners may update/delete their own channels after create (incl. if plan later drops).
+    match /events/{eventId} {
+      allow read: if true;
+      allow create: if isNonAnonymous() && (
+        isAdmin()
+        || (
+          request.resource.data.channelCode is string
+          && request.resource.data.ownerUid == request.auth.uid
+          && isPaidPlan()
+        )
+      );
+      allow update, delete: if isNonAnonymous() && (
+        (resource.data.ownerUid == request.auth.uid)
+        || isAdmin()
+      );
+    }
+
+    // Speakers (admin CMS)
+    match /speakers/{speakerId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Bridge bookkeeping (Admin SDK / functions only — no client writes)
+    match /mightyMembers/{mightyId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // Zoom Google→Mighty UID remapping (doc id = lowercased email)
+    // Clients may read only their own email doc to merge legacy tracker data once.
+    match /zoomLegacyByEmail/{emailKey} {
+      allow read: if isNonAnonymous()
+                  && request.auth.token.email is string
+                  && emailKey == request.auth.token.email.lower();
+      allow write: if false; // migration scripts / Admin SDK only
+    }
+
+    // Migration run logs (admin only)
+    match /_migrations/{docId} {
+      allow read, write: if isAdmin();
+    }
+
+    // B2B prospect short links (Licensed Agent portal + future sites).
+    // Doc id = 6-char code. Writes only via Cloud Functions (create/list/delete/resolve).
+    // Public clients resolve via resolveProspectLink — never direct client reads of others' links.
+    match /prospectLinks/{code} {
+      allow get: if isAuthenticated()
+                 && (resource.data.creatorUid == request.auth.uid || isAdmin());
+      // List/query only for Admin SDK in practice; associates use listMyProspectLinks callable.
+      allow list: if isAdmin();
+      allow create, update, delete: if false;
     }
   }
 }
