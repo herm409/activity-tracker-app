@@ -709,12 +709,13 @@ const TeamPage = ({ user, db, userProfile, setUserProfile, weekId }) => {
         setIsLoading(true);
         try {
             const teamRef = doc(db, 'artifacts', appId, 'public', 'data', 'teams', teamData.id);
-            await deleteDoc(teamRef);
-            
+            const batch = writeBatch(db);
+            batch.delete(teamRef);
             if (teamData.inviteCode) {
                 const codeRef = doc(db, 'artifacts', appId, 'public', 'data', 'inviteCodes', teamData.inviteCode);
-                await deleteDoc(codeRef);
+                batch.delete(codeRef);
             }
+            await batch.commit();
         } catch (error) {
             console.error("Error deleting team:", error);
             setIsLoading(false);

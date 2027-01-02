@@ -54,5 +54,16 @@ export const PLAN_LABELS = {
     PLATINUM: 'Platinum',
 };
 
-/** Where members can upgrade (TNV App / Mighty plans). */
-export const UPGRADE_URL = 'https://tnvapp.com';
+/**
+ * Direct Mighty Networks plan share links (web checkout only — no iOS IAP).
+ * Prefer UPGRADE_URLS.PRO / .PLATINUM for dual CTAs.
+ */
+export const UPGRADE_URLS = {
+    PRO: 'https://team-nuvision.mn.co/plans/1927813?bundle_token=1f7ed681aecf5624259ac8ddfbedba37&utm_source=suite',
+    PLATINUM:
+        'https://team-nuvision.mn.co/plans/1927814?bundle_token=698b7d055c312b62bde2ebcb1c7cbb09&utm_source=suite',
+    COMMUNITY: 'https://tnvapp.com',
+};
+
+/** @deprecated Prefer UPGRADE_URLS.PRO or dual CTAs — Pro is the default upgrade path. */
+export const UPGRADE_URL = UPGRADE_URLS.PRO;

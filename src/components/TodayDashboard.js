@@ -4,7 +4,7 @@ import { ActivityCard, PresentationActivityCard, DisciplineCheckbox } from './Ac
 import { calculatePoints } from '../utils/scoring';
 import confetti from 'canvas-confetti';
 import { getDailyBriefing } from '../services/aiService';
-import { UPGRADE_URL } from '../utils/planAccess';
+import { UPGRADE_URLS } from '../utils/planAccess';
 
 // --- Daily Par Progress Ring ---
 const DailyParRing = ({ todayPoints, dailyPar }) => {
@@ -324,19 +324,30 @@ const DailyBriefingUpgradeBanner = () => (
                 <p className="text-sm text-gray-600 leading-relaxed">
                     Pro and Platinum members get a personalized Diamond Coach briefing every day — strengths,
                     focus areas, and a clear game plan based on your activity and pipeline.
-                    Upgrade in the TNV App, then sign out and sign back in with Team NuVision so your plan refreshes.
+                    Upgrade via secure web checkout, then sign out and sign back in with Team NuVision so your plan refreshes.
                 </p>
             </div>
             <div className="flex-shrink-0 flex flex-col gap-2 sm:items-end">
-                <a
-                    href={UPGRADE_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 transition-colors shadow-sm"
-                >
-                    Upgrade to Pro
-                    <ArrowUpRight className="h-4 w-4" />
-                </a>
+                <div className="flex flex-col sm:flex-row gap-2">
+                    <a
+                        href={UPGRADE_URLS.PRO}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-indigo-600 text-white text-sm font-semibold hover:bg-indigo-700 transition-colors shadow-sm"
+                    >
+                        Upgrade to Pro
+                        <ArrowUpRight className="h-4 w-4" />
+                    </a>
+                    <a
+                        href={UPGRADE_URLS.PLATINUM}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg border border-amber-400 bg-amber-50 text-amber-900 text-sm font-semibold hover:bg-amber-100 transition-colors"
+                    >
+                        Platinum
+                        <ArrowUpRight className="h-4 w-4" />
+                    </a>
+                </div>
                 <p className="text-[11px] text-gray-400 flex items-center gap-1">
                     <Lock className="h-3 w-3" />
                     Included with Pro Access &amp; Platinum Access
